@@ -72,6 +72,14 @@ pub fn factory_reset(app: tauri::AppHandle, state: State<'_, AppState>) {
     *settings = crate::settings::Settings::default();
     crate::settings::save_settings(&settings);
 
+    // Linked devices: name and port (links stay).
+    use tauri::Manager;
+    if let Some(devices) = app.try_state::<std::sync::Arc<crate::devices::Service>>() {
+        if let Err(e) = devices.reset_preferences() {
+            log::warn!("factory reset: {e}");
+        }
+    }
+
     use tauri::Emitter;
     app.emit("apps-updated", ()).ok();
 }

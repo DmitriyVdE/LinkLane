@@ -347,6 +347,27 @@ impl Service {
         Ok(())
     }
 
+    /// Factory reset: the computer's name and the default port again. Links
+    /// stay.
+    pub fn reset_preferences(self: &Arc<Self>) -> Result<(), String> {
+        let port_changed = {
+            let mut store = self.store.lock().unwrap();
+            let port_changed = store.port.is_some();
+            store.name = None;
+            store.port = None;
+            self.save(&store)?;
+            port_changed
+        };
+        if port_changed && self.running() {
+            // Announces the new port and name.
+            self.listen();
+        } else if let Some(d) = self.discovery.lock().unwrap().as_mut() {
+            d.announce(&self.me.id, &self.name()).ok();
+        }
+        self.hooks.changed();
+        Ok(())
+    }
+
     /// (Re)starts the listeners on the chosen port and announces it.
     fn listen(self: &Arc<Self>) {
         let mut run = self.run.lock().unwrap();
@@ -420,7 +441,11 @@ impl Service {
     /// Binds every address on the chosen port, or, when that is taken, all
     /// on one free port.
     fn bind_all(&self, addrs: &[net::LanAddr]) -> Vec<TcpListener> {
-        let wanted = self.port();
+        let mut wanted = self.port();
+        if self.testing && wanted == DEFAULT_PORT {
+            // Never the port an installed LinkLane may use.
+            wanted = 0;
+        }
         match addrs.iter().map(|a| net::listen_on(a, wanted)).collect::<io::Result<Vec<_>>>() {
             Ok(listeners) => return listeners,
             Err(e) => log::warn!("devices: port {wanted} unavailable ({e}), using a free one"),

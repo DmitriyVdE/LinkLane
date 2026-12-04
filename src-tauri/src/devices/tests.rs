@@ -453,3 +453,15 @@ fn starts_offline_with_nothing_linked() {
     drop(service);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn factory_reset_keeps_links() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    a.service.reset_preferences().unwrap();
+    let store = identity::Store::load(&a.dir);
+    assert_eq!((store.name, store.port), (None, None));
+    assert_eq!(store.linked.len(), 1);
+    assert!(a.service.running());
+}

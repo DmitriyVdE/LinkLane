@@ -100,7 +100,7 @@ export default function GeneralTab() {
           <p className="text-sm font-medium">Factory reset</p>
           <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
             {confirmReset
-              ? "Are you sure you wish to reset all preferences?"
+              ? "Are you sure you wish to reset all preferences? Browser order, hidden browsers, hotkeys, and this computer's device name and port go back to the defaults. Linked devices stay linked."
               : "Restores all preferences to initial defaults."}
           </p>
         </div>
