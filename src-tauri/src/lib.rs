@@ -87,6 +87,9 @@ pub fn run() {
             devices::commands::start_device_link,
             devices::commands::finish_device_link,
             devices::commands::cancel_device_link,
+            devices::commands::set_devices_tab_open,
+            devices::commands::allow_device_linking,
+            devices::commands::cancel_incoming_device_link,
             devices::commands::unlink_device,
             devices::commands::send_to_device,
         ])

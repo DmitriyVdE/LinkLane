@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import GeneralTab from "./GeneralTab";
@@ -30,16 +31,38 @@ export default function PreferencesWindow() {
   }, []);
   useTauriEvent<null>("check-for-updates", onCheckForUpdates);
 
-  // Another computer asked to link: show the code on the Devices tab. Kept
-  // here so the code isn't missed while that tab isn't shown.
+  // Another computer asked to link: show the code on the Devices tab (which
+  // is open: linking is only allowed from there).
   const [incomingCode, setIncomingCode] = useState<LinkCode | null>(null);
-  const onLinkCode = useCallback((code: LinkCode) => {
-    setIncomingCode(code);
-    setActiveTab("devices");
-  }, []);
+  const onLinkCode = useCallback((code: LinkCode) => setIncomingCode(code), []);
   const onLinkCodeDone = useCallback(() => setIncomingCode(null), []);
   useTauriEvent<LinkCode>("device-link-code", onLinkCode);
   useTauriEvent<null>("device-link-code-done", onLinkCodeDone);
+
+  // Linked devices only listen on the network while one is linked or the
+  // Devices tab is open, so tell them when it opens and closes: switching
+  // tabs, or hiding or showing this window.
+  const [shown, setShown] = useState(false);
+  const onShown = useCallback(() => setShown(true), []);
+  useTauriEvent<null>("preferences-shown", onShown);
+  useEffect(() => {
+    const win = getCurrentWebviewWindow();
+    win.isVisible().then(setShown).catch(() => { });
+    let unlisten: (() => void) | undefined;
+    win
+      .onFocusChanged(({ payload: focused }) => {
+        if (focused) setShown(true);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => { });
+    return () => unlisten?.();
+  }, []);
+  const devicesTabOpen = activeTab === "devices" && shown;
+  useEffect(() => {
+    invoke("set_devices_tab_open", { open: devicesTabOpen }).catch(() => { });
+  }, [devicesTabOpen]);
 
   useEffect(() => {
     if (activeTab === "apps") {
@@ -70,6 +93,7 @@ export default function PreferencesWindow() {
     window
       .onCloseRequested(async (event) => {
         event.preventDefault();
+        setShown(false);
         await window.hide();
       })
       .then((fn) => {

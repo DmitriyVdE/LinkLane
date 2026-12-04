@@ -15,7 +15,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +33,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shown code waits for the other device.
 const CODE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long "Allow linking" stays on.
+const LINK_WINDOW: Duration = Duration::from_secs(120);
+/// Wrong codes (across tries) after which "Allow linking" turns off.
+const MAX_WRONG_CODES: u32 = 3;
 /// Connections handled at once; more are dropped. Linking holds one for up
 /// to `CODE_TIMEOUT`, a link a fraction of a second.
 const MAX_CONNECTIONS: usize = 16;
@@ -56,7 +60,8 @@ const MAX_NAME_BYTES: usize = 100;
 pub trait Hooks: Send + Sync + 'static {
     /// A linked device sent a link.
     fn open_link(&self, url: &str);
-    /// Another device wants to link: show this code.
+    /// Another device wants to link: show this code (in the Devices tab,
+    /// which is open, as linking is only allowed from there).
     fn show_code(&self, from: &str, code: &str);
     /// The code is no longer needed (linked, wrong code or timed out).
     fn code_done(&self);
@@ -90,6 +95,10 @@ pub struct DevicesView {
     pub listening_port: Option<u16>,
     /// Why this device doesn't listen, if it doesn't.
     pub listen_problem: Option<String>,
+    /// Other devices may ask to link (turned on in the Devices tab).
+    pub allow_linking: bool,
+    /// "Allow linking" turned off after too many wrong codes.
+    pub linking_locked: bool,
     pub linked: Vec<DeviceView>,
     pub nearby: Vec<DeviceView>,
 }
@@ -103,6 +112,23 @@ struct Outgoing {
     stream: Tls,
 }
 
+/// Whether other devices may ask to link, from the Devices tab.
+#[derive(Default)]
+struct LinkWindow {
+    /// Open until then. `None`: closed.
+    until: Option<Instant>,
+    wrong_codes: u32,
+    /// Closed after `MAX_WRONG_CODES`; the user has to open it again.
+    locked: bool,
+    /// Tells a timer whether the window it would close is still this one.
+    generation: u64,
+}
+
+/// A code this device shows for another device.
+struct Incoming {
+    cancel: Arc<tokio::sync::Notify>,
+}
+
 pub struct Service {
     me: Identity,
     dir: PathBuf,
@@ -114,10 +140,21 @@ pub struct Service {
     hooks: Arc<dyn Hooks>,
     connector: TlsConnector,
     acceptor: TlsAcceptor,
-    showing_code: Mutex<bool>,
-    outgoing: tokio::sync::Mutex<Option<Outgoing>>,
+    /// The Devices tab in Preferences is open (and its window shown).
+    tab_open: Mutex<bool>,
+    link_window: Mutex<LinkWindow>,
+    /// How long "Allow linking" stays on (shorter in tests).
+    link_window_length: Mutex<Duration>,
+    incoming: Mutex<Option<Incoming>>,
+    outgoing: Mutex<Option<Outgoing>>,
+    /// Bumped by every start and cancel of an outgoing link, so a start
+    /// that was cancelled while it waited for the other device ends there.
+    outgoing_generation: Mutex<u64>,
     discovery: Mutex<Option<Discovery>>,
     listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// Which listener run is current; one that was stopped meanwhile mustn't
+    /// announce itself.
+    run: Mutex<u64>,
     listening_port: Mutex<Option<u16>>,
     /// Why this device doesn't listen, for the Devices tab.
     listen_problem: Mutex<Option<String>>,
@@ -145,10 +182,15 @@ impl Service {
             hooks,
             connector,
             acceptor,
-            showing_code: Mutex::new(false),
-            outgoing: tokio::sync::Mutex::new(None),
+            tab_open: Mutex::new(false),
+            link_window: Mutex::new(LinkWindow::default()),
+            link_window_length: Mutex::new(LINK_WINDOW),
+            incoming: Mutex::new(None),
+            outgoing: Mutex::new(None),
+            outgoing_generation: Mutex::new(0),
             discovery: Mutex::new(None),
             listener: Mutex::new(None),
+            run: Mutex::new(0),
             listening_port: Mutex::new(None),
             listen_problem: Mutex::new(None),
             handlers: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
@@ -156,20 +198,127 @@ impl Service {
         }))
     }
 
-    /// Starts listening and announcing. Runs on Tauri's async runtime.
+    /// Starts listening and announcing if a device is linked. Runs on
+    /// Tauri's async runtime.
     pub fn start(self: &Arc<Self>) {
-        self.listen();
+        self.update_running();
+    }
+
+    /// Listening and mDNS run only while a device is linked or the Devices
+    /// tab is open, so a LinkLane that never links stays off the network.
+    fn should_run(&self) -> bool {
+        *self.tab_open.lock().unwrap() || !self.store.lock().unwrap().linked.is_empty()
+    }
+
+    fn running(&self) -> bool {
+        self.listener.lock().unwrap().is_some()
+    }
+
+    /// Starts or stops listening and mDNS to match `should_run`.
+    fn update_running(self: &Arc<Self>) {
+        match (self.should_run(), self.running()) {
+            (true, false) => self.listen(),
+            (false, true) => {
+                log::info!("devices: nothing linked and the Devices tab is closed, going offline");
+                self.shutdown();
+                self.peers.lock().unwrap().clear();
+                *self.listening_port.lock().unwrap() = None;
+                *self.listen_problem.lock().unwrap() = None;
+                self.hooks.changed();
+            }
+            _ => {}
+        }
     }
 
     /// Stops listening and withdraws this device from mDNS, so others see
-    /// it go at once instead of after the record expires. For quitting and
-    /// restarting; safe to call more than once.
+    /// it go at once instead of after the record expires. For going offline,
+    /// quitting and restarting; safe to call more than once.
     pub fn shutdown(&self) {
+        let mut run = self.run.lock().unwrap();
+        *run += 1;
         if let Some(listener) = self.listener.lock().unwrap().take() {
             listener.abort();
         }
         if let Some(discovery) = self.discovery.lock().unwrap().take() {
             discovery.shutdown();
+        }
+    }
+
+    /// The Devices tab opened or closed (or its window was shown or
+    /// hidden). Closing it also turns "Allow linking" off.
+    pub fn set_devices_tab(self: &Arc<Self>, open: bool) {
+        *self.tab_open.lock().unwrap() = open;
+        if !open {
+            self.close_link_window(false);
+        }
+        self.update_running();
+        self.hooks.changed();
+    }
+
+    /// Turns "Allow linking" on (for `LINK_WINDOW`, and only while the
+    /// Devices tab is open) or off.
+    pub fn allow_linking(self: &Arc<Self>, on: bool) -> Result<(), String> {
+        if !on {
+            self.close_link_window(false);
+            self.hooks.changed();
+            return Ok(());
+        }
+        if !*self.tab_open.lock().unwrap() {
+            return Err("Open Devices in Preferences first.".into());
+        }
+        let length = *self.link_window_length.lock().unwrap();
+        let generation = {
+            let mut window = self.link_window.lock().unwrap();
+            window.generation += 1;
+            window.until = Some(Instant::now() + length);
+            window.wrong_codes = 0;
+            window.locked = false;
+            window.generation
+        };
+        let service = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(length).await;
+            let Some(service) = service.upgrade() else {
+                return;
+            };
+            let expired = {
+                let mut window = service.link_window.lock().unwrap();
+                let expired = window.generation == generation && window.until.is_some();
+                if expired {
+                    window.until = None;
+                }
+                expired
+            };
+            // A code already shown keeps its own 2 minutes.
+            if expired {
+                service.hooks.changed();
+            }
+        });
+        self.hooks.changed();
+        Ok(())
+    }
+
+    /// Whether another device may ask to link right now.
+    fn accepting_links(&self) -> bool {
+        self.link_window.lock().unwrap().until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Turns "Allow linking" off and drops a code being shown. `locked`:
+    /// because of wrong codes.
+    fn close_link_window(&self, locked: bool) {
+        {
+            let mut window = self.link_window.lock().unwrap();
+            window.until = None;
+            window.generation += 1;
+            window.locked |= locked;
+        }
+        self.cancel_incoming();
+    }
+
+    /// Stops showing the code for another device; it gets told.
+    pub fn cancel_incoming(&self) {
+        if let Some(incoming) = self.incoming.lock().unwrap().as_ref() {
+            incoming.cancel.notify_one();
         }
     }
 
@@ -192,16 +341,20 @@ impl Service {
             store.port = port;
             self.save(&store)?;
         }
-        self.listen();
+        if self.running() {
+            self.listen();
+        }
         Ok(())
     }
 
     /// (Re)starts the listeners on the chosen port and announces it.
     fn listen(self: &Arc<Self>) {
+        let mut run = self.run.lock().unwrap();
+        *run += 1;
         if let Some(old) = self.listener.lock().unwrap().take() {
             old.abort();
         }
-        let task = tauri::async_runtime::spawn(Self::run_listeners(Arc::downgrade(self)));
+        let task = tauri::async_runtime::spawn(Self::run_listeners(Arc::downgrade(self), *run));
         *self.listener.lock().unwrap() = Some(task);
     }
 
@@ -222,7 +375,7 @@ impl Service {
     /// Listens on every local-network address (not on all addresses, so
     /// nothing gets in over a VPN tunnel), and starts over when the
     /// addresses change, e.g. on another Wi-Fi network.
-    async fn run_listeners(service: Weak<Self>) {
+    async fn run_listeners(service: Weak<Self>, run: u64) {
         loop {
             let Some(this) = service.upgrade() else {
                 return;
@@ -237,7 +390,7 @@ impl Service {
             } else {
                 None
             };
-            this.listening(port, problem);
+            this.listening(run, port, problem);
             drop(this);
 
             // Dropping the set stops these listeners (not the connections
@@ -294,7 +447,12 @@ impl Service {
     }
 
     /// Records where this device listens and announces it.
-    fn listening(self: &Arc<Self>, port: Option<u16>, problem: Option<&str>) {
+    fn listening(self: &Arc<Self>, run: u64, port: Option<u16>, problem: Option<&str>) {
+        // Held throughout, so a stop can't come in between.
+        let current = self.run.lock().unwrap();
+        if *current != run {
+            return;
+        }
         match port {
             Some(port) => log::info!("devices: listening on port {port}"),
             None => log::warn!("devices: not listening: {}", problem.unwrap_or("?")),
@@ -316,6 +474,7 @@ impl Service {
                 },
             }
         }
+        drop(current);
         self.hooks.changed();
     }
 
@@ -390,6 +549,8 @@ impl Service {
             port: store.port.unwrap_or(DEFAULT_PORT),
             listening_port: *self.listening_port.lock().unwrap(),
             listen_problem: self.listen_problem.lock().unwrap().clone(),
+            allow_linking: self.accepting_links(),
+            linking_locked: self.link_window.lock().unwrap().locked,
             linked,
             nearby,
         }
@@ -401,6 +562,10 @@ impl Service {
     /// authenticated, so names from it are only shown for devices that
     /// aren't linked; a linked device's name comes from its hello.
     pub(crate) fn set_peer(&self, key: String, peer: Peer) {
+        // A late mDNS event after going offline.
+        if !self.running() {
+            return;
+        }
         let changed = self.peers.lock().unwrap().insert(key, peer.clone()) != Some(peer);
         if changed {
             self.hooks.changed();
@@ -519,7 +684,7 @@ impl Service {
     }
 
     /// Sends `url` to the linked device `id`, whose picker then opens.
-    pub async fn send_link(&self, id: &str, url: &str) -> Result<(), String> {
+    pub async fn send_link(self: &Arc<Self>, id: &str, url: &str) -> Result<(), String> {
         let Some(url) = web_url(url) else {
             return Err("Only web links can be sent.".into());
         };
@@ -543,6 +708,7 @@ impl Service {
                     store.unlink(id);
                     self.save(&store).ok();
                 }
+                self.update_running();
                 self.hooks.changed();
                 Err(format!(
                     "{name} unlinked this computer, so it was removed here too. Link them again to send links."
@@ -553,14 +719,23 @@ impl Service {
     }
 
     /// Asks the device `id` to link. It shows a code, which goes to `finish_link`.
+    /// Nothing is locked while it waits, so Cancel works at any time.
     pub async fn start_link(&self, id: &str) -> Result<(), String> {
-        let mut outgoing = self.outgoing.lock().await;
-        *outgoing = None;
+        let generation = {
+            let mut generation = self.outgoing_generation.lock().unwrap();
+            *generation += 1;
+            *self.outgoing.lock().unwrap() = None;
+            *generation
+        };
         let (mut tls, name) = self.connect(id).await?;
         send(&mut tls, &Msg::PairStart).await.map_err(|e| friendly(&e))?;
         match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
             Ok(Ok(Msg::PairCodeShown)) => {
-                *outgoing = Some(Outgoing {
+                let current = self.outgoing_generation.lock().unwrap();
+                if *current != generation {
+                    return Err("Linking was cancelled.".into());
+                }
+                *self.outgoing.lock().unwrap() = Some(Outgoing {
                     peer_id: id.to_string(),
                     peer_name: name,
                     stream: tls,
@@ -575,13 +750,8 @@ impl Service {
     }
 
     /// Links with the device from `start_link` using the code it showed.
-    pub async fn finish_link(&self, code: &str) -> Result<(), String> {
-        let mut out = self
-            .outgoing
-            .lock()
-            .await
-            .take()
-            .ok_or("Start linking again.")?;
+    pub async fn finish_link(self: &Arc<Self>, code: &str) -> Result<(), String> {
+        let mut out = self.outgoing.lock().unwrap().take().ok_or("Start linking again.")?;
         timeout(
             STEP_TIMEOUT,
             pairing::initiate(&mut out.stream, code, &self.me.id, &out.peer_id),
@@ -594,16 +764,19 @@ impl Service {
         store.link(&out.peer_id, &out.peer_name);
         let saved = self.save(&store);
         drop(store);
+        self.update_running();
         self.hooks.changed();
         saved
     }
 
-    pub async fn cancel_link(&self) {
-        *self.outgoing.lock().await = None;
+    /// Stops linking from this side, also while `start_link` still waits.
+    pub fn cancel_link(&self) {
+        *self.outgoing_generation.lock().unwrap() += 1;
+        *self.outgoing.lock().unwrap() = None;
     }
 
     /// Forgets the device `id` and tells it, if it's online.
-    pub async fn unlink(&self, id: &str) -> Result<(), String> {
+    pub async fn unlink(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let saved = {
             let mut store = self.store.lock().unwrap();
             store.unlink(id);
@@ -615,6 +788,7 @@ impl Service {
                 answer(&mut tls).await.ok();
             }
         }
+        self.update_running();
         saved
     }
 
@@ -663,7 +837,7 @@ impl Service {
         (self.testing && local.ip().is_loopback()) || net::accepts_local(local.ip(), &net::lan_addrs())
     }
 
-    async fn handle(&self, tcp: TcpStream) -> io::Result<()> {
+    async fn handle(self: &Arc<Self>, tcp: TcpStream) -> io::Result<()> {
         if !self.accepts(tcp.local_addr()?) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not on a local-network adapter"));
         }
@@ -705,15 +879,35 @@ impl Service {
                     drop(store);
                     self.hooks.changed();
                 }
-                send(&mut tls, &Msg::Ok).await
+                let sent = send(&mut tls, &Msg::Ok).await;
+                self.update_running();
+                sent
             }
             Msg::PairStart => self.respond_link(tls, &peer_id, &name).await,
             _ => reply_error(&mut tls, "Unexpected message.").await,
         }
     }
 
-    async fn respond_link(&self, mut tls: Tls, peer_id: &str, peer_name: &str) -> io::Result<()> {
-        let busy = std::mem::replace(&mut *self.showing_code.lock().unwrap(), true);
+    /// Another device asks to link: only while "Allow linking" is on, one
+    /// at a time, and the window closes after `MAX_WRONG_CODES` wrong codes,
+    /// so the 6-digit code can't be guessed by trying.
+    async fn respond_link(self: &Arc<Self>, mut tls: Tls, peer_id: &str, peer_name: &str) -> io::Result<()> {
+        if !self.accepting_links() {
+            let refusal = format!(
+                "{} isn't accepting links: open Devices on it and turn on Allow linking.",
+                self.name()
+            );
+            return reply_error(&mut tls, &refusal).await;
+        }
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let busy = {
+            let mut incoming = self.incoming.lock().unwrap();
+            let busy = incoming.is_some();
+            if !busy {
+                *incoming = Some(Incoming { cancel: cancel.clone() });
+            }
+            busy
+        };
         if busy {
             return reply_error(&mut tls, "It is already linking with another device. Try again in a moment.").await;
         }
@@ -722,20 +916,50 @@ impl Service {
 
         let result = async {
             send(&mut tls, &Msg::PairCodeShown).await?;
-            timeout(CODE_TIMEOUT, pairing::respond(&mut tls, &code, &self.me.id, peer_id)).await?
+            tokio::select! {
+                done = timeout(CODE_TIMEOUT, pairing::respond(&mut tls, &code, &self.me.id, peer_id)) => done?,
+                _ = cancel.notified() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled here")),
+            }
         }
         .await;
 
-        *self.showing_code.lock().unwrap() = false;
+        *self.incoming.lock().unwrap() = None;
         self.hooks.code_done();
+        match &result {
+            Err(e) if pairing::is_wrong_code(e) => self.wrong_code(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                let message = format!("{} stopped linking. Start linking again.", self.name());
+                reply_error(&mut tls, &message).await.ok();
+                linger(&mut tls).await;
+            }
+            _ => {}
+        }
         result?;
 
         let mut store = self.store.lock().unwrap();
         store.link(peer_id, peer_name);
         self.save(&store).ok();
         drop(store);
+        // One link per "Allow linking".
+        self.close_link_window(false);
+        self.update_running();
         self.hooks.changed();
         Ok(())
+    }
+
+    /// Counts a wrong code; too many close the window until the user opens
+    /// it again.
+    fn wrong_code(&self) {
+        let locked = {
+            let mut window = self.link_window.lock().unwrap();
+            window.wrong_codes += 1;
+            window.wrong_codes >= MAX_WRONG_CODES
+        };
+        if locked {
+            log::warn!("devices: {MAX_WRONG_CODES} wrong codes, no more linking until it is allowed again");
+            self.close_link_window(true);
+        }
+        self.hooks.changed();
     }
 }
 
@@ -819,6 +1043,17 @@ fn answer_from(received: Result<io::Result<Msg>, tokio::time::error::Elapsed>) -
         Ok(Err(e)) => Err(friendly(&e)),
         Err(_) => Err(NO_ANSWER.into()),
     }
+}
+
+/// Closes our side and waits briefly for the other side to read what was
+/// sent and close too. Closing with unread data in the buffer resets the
+/// connection, and the other side may then lose the last message.
+async fn linger(tls: &mut Tls) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tls.shutdown().await.ok();
+    let mut sink = [0u8; 1024];
+    let drain = async { while matches!(tls.read(&mut sink).await, Ok(n) if n > 0) {} };
+    timeout(Duration::from_secs(2), drain).await.ok();
 }
 
 async fn reply_error(tls: &mut Tls, message: &str) -> io::Result<()> {

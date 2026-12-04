@@ -36,6 +36,10 @@ export interface DevicesView {
   listening_port: number | null;
   /** Why this device doesn't listen, if it doesn't. */
   listen_problem: string | null;
+  /** Other computers may ask to link (on for 2 minutes). */
+  allow_linking: boolean;
+  /** "Allow linking" turned off after 3 wrong codes. */
+  linking_locked: boolean;
   linked: DeviceView[];
   /** Found on the network, not linked yet. */
   nearby: DeviceView[];

@@ -81,6 +81,9 @@ pub(crate) fn show_preferences(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("preferences") {
         window.show().ok();
         window.set_focus().ok();
+        // The window tells the devices service whether its Devices tab is
+        // open, which depends on it being shown.
+        app.emit_to("preferences", "preferences-shown", ()).ok();
     } else {
         create_preferences_window(app);
     }

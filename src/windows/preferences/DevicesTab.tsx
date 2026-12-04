@@ -70,7 +70,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
       setLinking(device);
       setCode("");
     } catch (err) {
-      setError(`Couldn't reach ${device.name}. ${err}`);
+      setError(String(err));
     } finally {
       setBusy(false);
     }
@@ -90,6 +90,15 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
     }
   };
 
+  const setAllowLinking = async (on: boolean) => {
+    setError("");
+    await invoke("allow_device_linking", { on }).catch((err) => setError(String(err)));
+  };
+
+  const cancelIncoming = () => {
+    invoke("cancel_incoming_device_link").catch(() => {});
+  };
+
   const cancelLink = async () => {
     setLinking(null);
     await invoke("cancel_device_link").catch(() => {});
@@ -105,13 +114,20 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
     <div className="divide-y divide-gray-200 dark:divide-gray-700">
       {incomingCode && (
         <div className="mb-4 rounded-lg bg-blue-50 p-4 dark:bg-blue-900/30">
-          <p className="text-sm font-medium">{incomingCode.from} wants to link with this computer.</p>
-          <p className="mt-1 text-xs text-gray-600 dark:text-gray-300">Enter this code on {incomingCode.from}:</p>
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <p className="break-words text-sm font-medium">{incomingCode.from} wants to link with this computer.</p>
+              <p className="mt-1 text-xs text-gray-600 dark:text-gray-300">Enter this code on {incomingCode.from}:</p>
+            </div>
+            <button onClick={cancelIncoming} className={secondary} type="button">
+              Cancel
+            </button>
+          </div>
           <p className="mt-2 font-mono text-3xl tracking-widest">
             {incomingCode.code.slice(0, 3)} {incomingCode.code.slice(3)}
           </p>
           <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-            Didn't ask for this? Ignore it. The code stops working after 2 minutes.
+            Didn't ask for this? Click Cancel. The code stops working after 2 minutes.
           </p>
         </div>
       )}
@@ -161,6 +177,38 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
         />
       </div>
 
+      {/* Allow linking */}
+      <div className="flex items-start justify-between py-4">
+        <div>
+          <p className="text-sm font-medium">Allow linking</p>
+          <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+            Lets another computer ask to link with this one. Turns off after 2 minutes, after a link, and when you
+            leave this tab.
+          </p>
+          {devices.linking_locked && (
+            <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+              Turned off after 3 wrong codes. Turn it on again to let a computer try again.
+            </p>
+          )}
+        </div>
+        <button
+          onClick={() => setAllowLinking(!devices.allow_linking)}
+          role="switch"
+          aria-checked={devices.allow_linking}
+          aria-label="Allow linking"
+          className={`relative ml-6 mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+            devices.allow_linking ? "bg-blue-500" : "bg-gray-300 dark:bg-gray-600"
+          }`}
+          type="button"
+        >
+          <span
+            className={`inline-block size-5 rounded-full bg-white shadow transition-transform ${
+              devices.allow_linking ? "translate-x-5.5" : "translate-x-0.5"
+            }`}
+          />
+        </button>
+      </div>
+
       {/* Linked */}
       <div className="py-4">
         <p className="text-sm font-medium">Linked devices</p>
@@ -194,7 +242,8 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
       <div className="py-4">
         <p className="text-sm font-medium">On this network</p>
         <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-          Other computers running LinkLane. Link one, then type the code it shows.
+          Other computers running LinkLane. On the other computer, open Devices and turn on Allow linking. Then click
+          Link here and type the code it shows.
         </p>
         {devices.nearby.length === 0 ? (
           <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">

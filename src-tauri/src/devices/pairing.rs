@@ -50,6 +50,11 @@ fn wrong_code() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "The code didn't match.")
 }
 
+/// Whether linking failed because the other side used another code.
+pub fn is_wrong_code(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+}
+
 fn unexpected(msg: Msg) -> io::Error {
     match msg {
         Msg::Error { message } => io::Error::other(super::wire::PeerSaid(message)),

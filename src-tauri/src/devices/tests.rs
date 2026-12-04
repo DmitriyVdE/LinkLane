@@ -37,9 +37,12 @@ async fn device(name: &str) -> Device {
     let hooks = Arc::new(TestHooks::default());
     let service = Service::build(dir.clone(), hooks.clone(), true).unwrap();
     service.set_name(name).unwrap();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(Service::serve(Arc::downgrade(&service), listener));
+    service.store.lock().unwrap().port = Some(0); // any free port
+    // With the Devices tab open it listens (on 127.0.0.1 in tests).
+    service.set_devices_tab(true);
+    let listening = || *service.listening_port.lock().unwrap();
+    assert!(eventually(|| listening().is_some()).await);
+    let port = listening().unwrap();
     Device { service, hooks, port, dir }
 }
 
@@ -67,6 +70,7 @@ async fn eventually(check: impl Fn() -> bool) -> bool {
 }
 
 async fn link(a: &Device, b: &Device) {
+    b.service.allow_linking(true).unwrap();
     a.service.start_link(b.service.my_id()).await.unwrap();
     let code = b.hooks.code.lock().unwrap().clone().unwrap();
     a.service.finish_link(&code).await.unwrap();
@@ -94,16 +98,14 @@ async fn links_with_the_code_and_sends_a_link() {
 async fn a_wrong_code_links_nothing() {
     let (a, b) = (device("Mac").await, device("PC").await);
     introduce(&a, &b);
-    a.service.start_link(b.service.my_id()).await.unwrap();
-    let code = b.hooks.code.lock().unwrap().clone().unwrap();
-    let wrong = if code == "000000" { "111111" } else { "000000" };
-    assert!(a.service.finish_link(wrong).await.is_err());
+    b.service.allow_linking(true).unwrap();
+    try_wrong_code(&a, &b).await;
 
     assert!(a.service.view().linked.is_empty());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(b.service.view().linked.is_empty());
     // The shown code is gone, so another try can start.
-    assert!(!*b.service.showing_code.lock().unwrap());
+    assert!(b.service.incoming.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -310,10 +312,144 @@ async fn drops_connections_over_the_limit() {
 #[tokio::test]
 async fn a_running_listener_doesnt_keep_the_service_alive() {
     let d = device("Mac").await;
-    d.service.store.lock().unwrap().port = Some(0); // any free port
-    d.service.listen();
-    assert!(eventually(|| d.service.listening_port.lock().unwrap().is_some()).await);
     let weak = Arc::downgrade(&d.service);
     drop(d);
     assert!(eventually(|| weak.strong_count() == 0).await);
+}
+
+/// `a` asks `b` to link and types a wrong code.
+async fn try_wrong_code(a: &Device, b: &Device) {
+    a.service.start_link(b.service.my_id()).await.unwrap();
+    let code = b.hooks.code.lock().unwrap().clone().unwrap();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let err = a.service.finish_link(wrong).await.unwrap_err();
+    assert!(err.contains("didn't match"), "{err}");
+    // b has counted it once its side of the connection ended.
+    assert!(eventually(|| b.service.incoming.lock().unwrap().is_none()).await);
+}
+
+#[tokio::test]
+async fn refuses_to_link_unless_linking_is_allowed() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
+    assert!(err.contains("PC isn't accepting links"), "{err}");
+    assert!(b.hooks.code.lock().unwrap().is_none());
+
+    // Only from the open Devices tab.
+    b.service.set_devices_tab(false);
+    assert!(b.service.allow_linking(true).is_err());
+}
+
+#[tokio::test]
+async fn stops_linking_after_three_wrong_codes() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    b.service.allow_linking(true).unwrap();
+    for _ in 0..MAX_WRONG_CODES {
+        try_wrong_code(&a, &b).await;
+    }
+    let view = b.service.view();
+    assert!(!view.allow_linking && view.linking_locked);
+    let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
+    assert!(err.contains("isn't accepting links"), "{err}");
+
+    // Turning it on again starts over.
+    b.service.allow_linking(true).unwrap();
+    assert!(!b.service.view().linking_locked);
+    link(&a, &b).await;
+}
+
+#[tokio::test]
+async fn allow_linking_turns_itself_off() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    *b.service.link_window_length.lock().unwrap() = Duration::from_millis(200);
+    b.service.allow_linking(true).unwrap();
+    assert!(b.service.view().allow_linking);
+    assert!(eventually(|| !b.service.view().allow_linking).await);
+    assert!(a.service.start_link(b.service.my_id()).await.is_err());
+    assert!(!b.service.view().linking_locked);
+}
+
+#[tokio::test]
+async fn closing_the_tab_stops_linking_and_drops_the_code() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    b.service.allow_linking(true).unwrap();
+    a.service.start_link(b.service.my_id()).await.unwrap();
+    b.service.set_devices_tab(false);
+    let err = a.service.finish_link("123456").await.unwrap_err();
+    assert!(err.contains("PC stopped linking"), "{err}");
+    assert!(!b.service.view().allow_linking);
+    assert!(b.service.view().linked.is_empty());
+}
+
+#[tokio::test]
+async fn the_asked_device_can_cancel() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    b.service.allow_linking(true).unwrap();
+    a.service.start_link(b.service.my_id()).await.unwrap();
+    b.service.cancel_incoming();
+    assert!(eventually(|| b.service.incoming.lock().unwrap().is_none()).await);
+    let err = a.service.finish_link("123456").await.unwrap_err();
+    assert!(err.contains("stopped linking"), "{err}");
+    // Not a wrong code, and b can still be asked.
+    assert!(b.service.view().allow_linking);
+    link(&a, &b).await;
+}
+
+#[tokio::test]
+async fn refuses_a_second_device_while_showing_a_code() {
+    let (a, b, c) = (device("Mac").await, device("PC").await, device("Other").await);
+    introduce(&a, &b);
+    introduce(&c, &b);
+    b.service.allow_linking(true).unwrap();
+    a.service.start_link(b.service.my_id()).await.unwrap();
+    let err = c.service.start_link(b.service.my_id()).await.unwrap_err();
+    assert!(err.contains("already linking"), "{err}");
+    // a's code still works.
+    let code = b.hooks.code.lock().unwrap().clone().unwrap();
+    a.service.finish_link(&code).await.unwrap();
+}
+
+#[tokio::test]
+async fn is_on_the_network_only_while_linked_or_the_tab_is_open() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    let listening = |d: &Device| d.service.listening_port.lock().unwrap().is_some();
+
+    // Tab closed, nothing linked: offline.
+    a.service.set_devices_tab(false);
+    assert!(!a.service.running() && !listening(&a));
+    a.service.set_devices_tab(true);
+    assert!(eventually(|| listening(&a)).await);
+
+    // Linked: stays on with the tab closed, on both sides.
+    introduce(&a, &b);
+    link(&a, &b).await;
+    a.service.set_devices_tab(false);
+    b.service.set_devices_tab(false);
+    assert!(a.service.running() && b.service.running());
+    a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap();
+
+    // Unlinked: both go offline.
+    a.service.unlink(b.service.my_id()).await.unwrap();
+    assert!(!a.service.running());
+    assert!(eventually(|| !b.service.running()).await);
+    assert!(!listening(&a) && !listening(&b));
+
+    // A port change while offline doesn't start it.
+    a.service.set_port(Some(closed_port())).unwrap();
+    assert!(!a.service.running());
+}
+
+#[test]
+fn starts_offline_with_nothing_linked() {
+    let dir = std::env::temp_dir().join(format!("linklane-dev-offline-{}", rand::random::<u32>()));
+    let service = Service::build(dir.clone(), Arc::new(TestHooks::default()), true).unwrap();
+    service.start();
+    assert!(!service.running());
+    drop(service);
+    std::fs::remove_dir_all(&dir).ok();
 }
