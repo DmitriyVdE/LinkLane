@@ -36,8 +36,24 @@ pub fn installed_app_names() -> Vec<String> {
     browsers().into_iter().map(|b| b.name).collect()
 }
 
-/// The computer's name.
+/// The computer's name: its full host name (`COMPUTERNAME` is the NetBIOS
+/// name, cut to 15 characters and in capitals).
 pub fn computer_name() -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW};
+
+    let mut len: u32 = 0;
+    // Fails with "more data" and sets `len` to the size needed.
+    unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) }.ok();
+    if len > 0 {
+        let mut buf = vec![0u16; len as usize];
+        if unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, Some(PWSTR(buf.as_mut_ptr())), &mut len) }.is_ok() {
+            let name = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string())
 }
 
@@ -448,6 +464,12 @@ mod icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_computer_name() {
+        let name = computer_name();
+        assert!(!name.is_empty() && !name.contains('\0'), "{name:?}");
+    }
 
     #[test]
     fn finds_the_exe_in_a_quoted_command() {

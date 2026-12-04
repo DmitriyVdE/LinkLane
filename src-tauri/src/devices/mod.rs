@@ -542,6 +542,8 @@ impl Service {
     }
 
     pub fn view(&self) -> DevicesView {
+        // Before `peers` is locked: it may ask the system.
+        let name = self.name();
         let store = self.store.lock().unwrap().clone();
         let peers = self.peers.lock().unwrap();
         let online = |id: &str| peers.values().any(|p| p.id == id);
@@ -570,7 +572,7 @@ impl Service {
 
         DevicesView {
             id: self.me.id.clone(),
-            name: self.name(),
+            name,
             port: store.port.unwrap_or(DEFAULT_PORT),
             listening_port: *self.listening_port.lock().unwrap(),
             listen_problem: self.listen_problem.lock().unwrap().clone(),
