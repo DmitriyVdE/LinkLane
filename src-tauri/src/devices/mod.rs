@@ -961,6 +961,11 @@ impl Service {
     /// Asks the device `id` to link. It shows a code, which goes to `finish_link`.
     /// Nothing is locked while it waits, so Cancel works at any time.
     pub async fn start_link(&self, id: &str) -> Result<(), String> {
+        let name = self.device_name(id);
+        self.start_link_with(id).await.map_err(|e| name_the_device(e, &name))
+    }
+
+    async fn start_link_with(&self, id: &str) -> Result<(), String> {
         let generation = {
             let mut generation = self.outgoing_generation.lock().unwrap();
             *generation += 1;
@@ -997,8 +1002,9 @@ impl Service {
             pairing::initiate(&mut out.stream, code, &self.me.id, &out.peer_id),
         )
         .await
-        .map_err(|_| format!("{NO_ANSWER} Start linking again."))?
-        .map_err(|e| format!("{} Start linking again.", friendly(&e)))?;
+        .map_err(|_| NO_ANSWER.to_string())
+        .and_then(|done| done.map_err(|e| friendly(&e)))
+        .map_err(|e| format!("{} Start linking again.", name_the_device(e, &out.peer_name)))?;
 
         let mut store = self.store.lock().unwrap();
         store.link(&out.peer_id, &out.peer_name);
@@ -1007,6 +1013,20 @@ impl Service {
         self.update_running();
         self.hooks.changed();
         saved
+    }
+
+    /// The name to show for the device `id`: as linked, or as found.
+    fn device_name(&self, id: &str) -> String {
+        if let Some(device) = self.store.lock().unwrap().linked.iter().find(|d| d.id == id) {
+            return device.name.clone();
+        }
+        self.peers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|p| p.id == id && !p.name.is_empty())
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "the other computer".into())
     }
 
     /// Stops linking from this side, also while `start_link` still waits.
@@ -1396,6 +1416,15 @@ fn friendly(e: &io::Error) -> String {
         }
         InvalidData => "It sent something this LinkLane doesn't understand. Update LinkLane on both devices.".into(),
         _ => "Something went wrong on the network.".into(),
+    }
+}
+
+/// "It didn't answer in time." with the device's name in it.
+fn name_the_device(error: String, name: &str) -> String {
+    if error == NO_ANSWER {
+        format!("Couldn't reach {name}: it didn't answer in time.")
+    } else {
+        error
     }
 }
 

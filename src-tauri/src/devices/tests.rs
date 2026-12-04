@@ -458,6 +458,34 @@ fn closed_port() -> u16 {
 }
 
 #[test]
+fn names_the_device_that_didnt_answer() {
+    assert_eq!(name_the_device(NO_ANSWER.into(), "PC"), "Couldn't reach PC: it didn't answer in time.");
+    assert_eq!(name_the_device("The code didn't match.".into(), "PC"), "The code didn't match.");
+}
+
+/// A device that takes the connection but never answers is named in the
+/// error. (Takes the 8-second dial budget.)
+#[tokio::test]
+async fn names_a_device_that_doesnt_answer_when_linking() {
+    let a = device("Mac").await;
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((tcp, _)) = silent.accept().await {
+            open.push(tcp);
+        }
+    });
+    a.service.set_peer(
+        "quiet.test".into(),
+        Peer { id: "quiet".into(), name: "Quiet PC".into(), addrs: vec![Ipv4Addr::LOCALHOST], port },
+    );
+    let err = a.service.start_link("quiet").await.unwrap_err();
+    assert_eq!(err, "Couldn't reach Quiet PC: it didn't answer in time.");
+    held.abort();
+}
+
+#[test]
 fn turns_network_errors_into_sentences() {
     let said = io::Error::other(wire::PeerSaid("The code didn't match.".into()));
     assert_eq!(friendly(&said), "The code didn't match.");

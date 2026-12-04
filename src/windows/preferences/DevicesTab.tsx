@@ -16,14 +16,6 @@ const primary = `${button} bg-blue-500 text-white hover:bg-blue-600 active:bg-bl
 const secondary = `${button} bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600`;
 const danger = `${button} bg-red-50 text-red-600 hover:bg-red-100 dark:bg-red-900/30 dark:text-red-400 dark:hover:bg-red-900/50`;
 
-/** The error for a link with `device`, naming it when it didn't answer. */
-function linkError(device: DeviceView, err: unknown): string {
-  const message = String(err);
-  return message === "It didn't answer in time."
-    ? `Couldn't reach ${device.name}: it didn't answer in time.`
-    : message;
-}
-
 export default function DevicesTab({ incomingCode, visible }: { incomingCode: LinkCode | null; visible: boolean }) {
   const { devices, problem } = useDevices();
   const [name, setName] = useState("");
@@ -92,7 +84,7 @@ export default function DevicesTab({ incomingCode, visible }: { incomingCode: Li
       if (attempt.current === thisAttempt) setLinking({ device, stage: "code" });
     } catch (err) {
       if (attempt.current === thisAttempt) {
-        setError(linkError(device, err));
+        setError(String(err));
         setLinking(null);
       }
     }
@@ -105,7 +97,7 @@ export default function DevicesTab({ incomingCode, visible }: { incomingCode: Li
     try {
       await invoke("finish_device_link", { code });
     } catch (err) {
-      setError(linkError(linking.device, err));
+      setError(String(err));
     } finally {
       setLinking(null);
       setBusy(false);
