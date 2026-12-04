@@ -16,17 +16,17 @@
   WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}" "" "LinkLane URL"
   WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}" "FriendlyTypeName" "LinkLane URL"
   WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}\Application" "ApplicationName" "LinkLane"
-  WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}\Application" "ApplicationIcon" "$INSTDIR${MAINBINARYNAME}.exe,0"
-  WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}\DefaultIcon" "" "$INSTDIR${MAINBINARYNAME}.exe,0"
-  WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}\shell\open\command" "" '"$INSTDIR${MAINBINARYNAME}.exe" "%1"'
+  WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}\Application" "ApplicationIcon" "$INSTDIR\${MAINBINARYNAME}.exe,0"
+  WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}\DefaultIcon" "" "$INSTDIR\${MAINBINARYNAME}.exe,0"
+  WriteRegStr SHCTX "Software\Classes\${LINKLANE_PROGID}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
 
   ; The registered browser and what it can open.
   WriteRegStr SHCTX "${LINKLANE_CLIENT}" "" "LinkLane"
-  WriteRegStr SHCTX "${LINKLANE_CLIENT}\DefaultIcon" "" "$INSTDIR${MAINBINARYNAME}.exe,0"
-  WriteRegStr SHCTX "${LINKLANE_CLIENT}\shell\open\command" "" '"$INSTDIR${MAINBINARYNAME}.exe"'
+  WriteRegStr SHCTX "${LINKLANE_CLIENT}\DefaultIcon" "" "$INSTDIR\${MAINBINARYNAME}.exe,0"
+  WriteRegStr SHCTX "${LINKLANE_CLIENT}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe"'
   WriteRegStr SHCTX "${LINKLANE_CLIENT}\Capabilities" "ApplicationName" "LinkLane"
   WriteRegStr SHCTX "${LINKLANE_CLIENT}\Capabilities" "ApplicationDescription" "Every link finds its lane to the right browser"
-  WriteRegStr SHCTX "${LINKLANE_CLIENT}\Capabilities" "ApplicationIcon" "$INSTDIR${MAINBINARYNAME}.exe,0"
+  WriteRegStr SHCTX "${LINKLANE_CLIENT}\Capabilities" "ApplicationIcon" "$INSTDIR\${MAINBINARYNAME}.exe,0"
   WriteRegStr SHCTX "${LINKLANE_CLIENT}\Capabilities\StartMenu" "StartMenuInternet" "LinkLane"
   WriteRegStr SHCTX "${LINKLANE_CLIENT}\Capabilities\URLAssociations" "http" "${LINKLANE_PROGID}"
   WriteRegStr SHCTX "${LINKLANE_CLIENT}\Capabilities\URLAssociations" "https" "${LINKLANE_PROGID}"
