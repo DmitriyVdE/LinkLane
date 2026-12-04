@@ -34,6 +34,8 @@ export interface DevicesView {
   port: number;
   /** Port actually listened on; differs when the chosen one was taken. */
   listening_port: number | null;
+  /** Why this device doesn't listen, if it doesn't. */
+  listen_problem: string | null;
   linked: DeviceView[];
   /** Found on the network, not linked yet. */
   nearby: DeviceView[];

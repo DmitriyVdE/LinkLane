@@ -182,7 +182,7 @@ async fn listens_on_the_chosen_port_or_a_free_one() {
     assert!(eventually(|| listening() == Some(free)).await);
     assert_eq!(d.service.view().port, free);
 
-    let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let taken_port = taken.local_addr().unwrap().port();
     d.service.set_port(Some(taken_port)).unwrap();
     assert!(eventually(|| listening().is_some_and(|p| p != taken_port && p != free)).await);

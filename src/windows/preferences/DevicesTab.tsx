@@ -145,8 +145,8 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
               Port {devices.port} is in use by another app, so LinkLane uses {devices.listening_port}.
             </p>
           )}
-          {devices.listening_port === null && (
-            <p className="mt-1 text-xs text-red-600 dark:text-red-400">LinkLane can't listen on the network.</p>
+          {devices.listen_problem && (
+            <p className="mt-1 text-xs text-red-600 dark:text-red-400">{devices.listen_problem}</p>
           )}
           {portError && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{portError}</p>}
         </div>

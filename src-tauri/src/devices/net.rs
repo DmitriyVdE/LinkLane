@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use if_addrs::{IfAddr, Interface};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 /// An IPv4 address of one local-network adapter.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,9 +20,11 @@ pub struct LanAddr {
 
 /// Adapter name prefixes (macOS) and parts (Windows) of VPNs, tunnels and
 /// virtual switches. Most tunnels are also point-to-point, which is checked
-/// separately; this catches the ones that aren't.
+/// separately; this catches the ones that aren't. On Windows adapters are
+/// also checked by type and description (`windows_tunnels`), as a VPN
+/// adapter's name is often just "Ethernet 3". `feth` is ZeroTier on macOS.
 const TUNNEL_PREFIXES: &[&str] = &[
-    "utun", "ipsec", "ppp", "tun", "tap", "gif", "stf", "awdl", "llw", "anpi",
+    "utun", "ipsec", "ppp", "tun", "tap", "gif", "stf", "awdl", "llw", "anpi", "feth",
 ];
 const TUNNEL_PARTS: &[&str] = &[
     "vpn", "nordlynx", "wireguard", "wintun", "tap-", "openvpn", "tailscale", "zerotier",
@@ -38,10 +40,95 @@ pub fn is_tunnel_name(name: &str) -> bool {
 /// Whether LinkLane uses this adapter address for linked devices: IPv4, not
 /// loopback, not a tunnel.
 pub fn is_lan_interface(intf: &Interface) -> bool {
+    #[cfg(windows)]
+    if windows_tunnels::is_tunnel(&intf.adapter_name) {
+        return false;
+    }
     matches!(intf.addr, IfAddr::V4(_))
         && !intf.is_loopback()
         && !intf.is_p2p()
         && !is_tunnel_name(&intf.name)
+}
+
+/// Descriptions of Windows VPN and virtual adapters whose type says
+/// "Ethernet" (TAP-based VPNs, ZeroTier, Hyper-V's virtual switch, ...).
+const TUNNEL_DESCRIPTIONS: &[&str] = &[
+    "tap-windows", "wintun", "wireguard", "tailscale", "zerotier", "openvpn", "nordlynx", "vpn",
+    "anyconnect", "fortinet", "pangp", "hyper-v virtual ethernet",
+];
+
+/// Whether a Windows adapter is a VPN or tunnel, by its type (`IfType`),
+/// tunnel type and description rather than its name.
+pub fn is_tunnel_adapter(if_type: u32, is_tunnel_type: bool, description: &str) -> bool {
+    const IF_TYPE_PROP_VIRTUAL: u32 = 53; // WireGuard, Wintun (Tailscale, NordLynx)
+    const IF_TYPE_PPP: u32 = 23;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    let description = description.to_lowercase();
+    matches!(if_type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_PPP | IF_TYPE_TUNNEL)
+        || is_tunnel_type
+        || TUNNEL_DESCRIPTIONS.iter().any(|d| description.contains(d))
+}
+
+#[cfg(windows)]
+mod windows_tunnels {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::TUNNEL_TYPE_NONE;
+
+    /// mDNS asks about every adapter every few seconds, so the list is
+    /// kept for a moment.
+    static CACHE: Mutex<Option<(Instant, HashSet<String>)>> = Mutex::new(None);
+
+    /// Whether the adapter (by its GUID name, `Interface::adapter_name`) is
+    /// a VPN or tunnel.
+    pub fn is_tunnel(adapter_name: &str) -> bool {
+        let mut cache = CACHE.lock().unwrap();
+        if !cache.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(5)) {
+            *cache = Some((Instant::now(), scan()));
+        }
+        cache.as_ref().is_some_and(|(_, names)| names.contains(adapter_name))
+    }
+
+    fn scan() -> HashSet<String> {
+        const AF_INET: u32 = 2;
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 16 * 1024;
+        for _ in 0..3 {
+            // u64s keep the buffer aligned for the structs in it.
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+            let first = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            let result = unsafe { GetAdaptersAddresses(AF_INET, flags, None, Some(first), &mut size) };
+            if result == ERROR_BUFFER_OVERFLOW.0 {
+                continue;
+            }
+            if result != NO_ERROR.0 {
+                log::debug!("devices: GetAdaptersAddresses failed ({result})");
+                return HashSet::new();
+            }
+            let mut tunnels = HashSet::new();
+            let mut next = first.cast_const();
+            while !next.is_null() {
+                // SAFETY: a list Windows just wrote into `buf`, which outlives this loop.
+                let adapter = unsafe { &*next };
+                let description = unsafe { adapter.Description.to_string() }.unwrap_or_default();
+                if super::is_tunnel_adapter(adapter.IfType, adapter.TunnelType != TUNNEL_TYPE_NONE, &description) {
+                    if let Ok(name) = unsafe { adapter.AdapterName.to_string() } {
+                        tunnels.insert(name);
+                    }
+                }
+                next = adapter.Next;
+            }
+            return tunnels;
+        }
+        HashSet::new()
+    }
 }
 
 /// The local-network addresses of this computer right now.
@@ -96,6 +183,25 @@ pub fn accepts_local(local: IpAddr, lan: &[LanAddr]) -> bool {
     }
 }
 
+/// Listens on `lan`'s address only. On macOS the socket is also bound to the
+/// adapter (`IP_BOUND_IF`): macOS accepts packets for an address on any
+/// adapter, so without it a connection over a VPN tunnel to the LAN address
+/// would get in. Windows only accepts them on the adapter that has the
+/// address.
+pub fn listen_on(lan: &LanAddr, port: u16) -> io::Result<TcpListener> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "macos")]
+    if let Some(index) = lan.index.and_then(std::num::NonZeroU32::new) {
+        socket.bind_device_by_index_v4(Some(index))?;
+    }
+    socket.bind(&SocketAddr::V4(SocketAddrV4::new(lan.ip, port)).into())?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
 /// Connects to `addr`, sending through the adapter `via` when given.
 pub async fn connect(addr: SocketAddrV4, via: Option<&LanAddr>, timeout: Duration) -> io::Result<TcpStream> {
     let socket = bound_socket(via)?;
@@ -142,6 +248,17 @@ mod tests {
         for name in ["en0", "en7", "Ethernet", "Wi-Fi", "bridge100"] {
             assert!(!is_tunnel_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn recognizes_windows_tunnels_by_type_and_description() {
+        assert!(is_tunnel_adapter(53, false, "WireGuard Tunnel")); // "Ethernet 3" by name
+        assert!(is_tunnel_adapter(6, false, "TAP-Windows Adapter V9"));
+        assert!(is_tunnel_adapter(6, true, "Some adapter"));
+        assert!(is_tunnel_adapter(131, false, "Teredo"));
+        assert!(!is_tunnel_adapter(6, false, "Intel(R) Ethernet Connection I219-V"));
+        assert!(!is_tunnel_adapter(71, false, "Intel(R) Wi-Fi 6 AX201 160MHz"));
+        assert!(is_tunnel_name("feth1234"));
     }
 
     #[test]

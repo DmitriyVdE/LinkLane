@@ -38,6 +38,8 @@ const CODE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNECTIONS: usize = 16;
 /// Longest any one incoming connection may take.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(150);
+/// How often the listeners check whether the network changed.
+const ADDR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// At most this many addresses are tried per connection, within this time,
@@ -86,6 +88,8 @@ pub struct DevicesView {
     pub port: u16,
     /// The port actually listened on; differs when the chosen one was taken.
     pub listening_port: Option<u16>,
+    /// Why this device doesn't listen, if it doesn't.
+    pub listen_problem: Option<String>,
     pub linked: Vec<DeviceView>,
     pub nearby: Vec<DeviceView>,
 }
@@ -115,6 +119,8 @@ pub struct Service {
     discovery: Mutex<Option<Discovery>>,
     listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     listening_port: Mutex<Option<u16>>,
+    /// Why this device doesn't listen, for the Devices tab.
+    listen_problem: Mutex<Option<String>>,
     /// Limits the connections handled at once.
     handlers: Arc<tokio::sync::Semaphore>,
     /// Tests: accept 127.0.0.1 (normal use refuses it) and stay off mDNS.
@@ -144,6 +150,7 @@ impl Service {
             discovery: Mutex::new(None),
             listener: Mutex::new(None),
             listening_port: Mutex::new(None),
+            listen_problem: Mutex::new(None),
             handlers: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             testing,
         }))
@@ -177,51 +184,121 @@ impl Service {
         Ok(())
     }
 
-    /// (Re)starts the listener on the chosen port and announces it.
+    /// (Re)starts the listeners on the chosen port and announces it.
     fn listen(self: &Arc<Self>) {
         if let Some(old) = self.listener.lock().unwrap().take() {
             old.abort();
         }
         let service = self.clone();
-        let task = tauri::async_runtime::spawn(async move {
-            let wanted = service.port();
-            let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, wanted)).await {
-                Ok(l) => l,
-                Err(e) => {
-                    log::warn!("devices: port {wanted} unavailable ({e}), using a free one");
-                    match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
-                        Ok(l) => l,
-                        Err(e) => {
-                            log::warn!("devices: can't listen: {e}");
-                            *service.listening_port.lock().unwrap() = None;
-                            service.hooks.changed();
-                            return;
-                        }
-                    }
-                }
+        let task = tauri::async_runtime::spawn(async move { service.run_listeners().await });
+        *self.listener.lock().unwrap() = Some(task);
+    }
+
+    /// The addresses to listen on: one per local-network adapter (the
+    /// loopback address in tests).
+    fn listen_addrs(&self) -> Vec<net::LanAddr> {
+        if self.testing {
+            return vec![net::LanAddr {
+                name: "loopback".into(),
+                ip: Ipv4Addr::LOCALHOST,
+                netmask: Ipv4Addr::new(255, 0, 0, 0),
+                index: None,
+            }];
+        }
+        net::lan_addrs()
+    }
+
+    /// Listens on every local-network address (not on all addresses, so
+    /// nothing gets in over a VPN tunnel), and starts over when the
+    /// addresses change, e.g. on another Wi-Fi network.
+    async fn run_listeners(self: Arc<Self>) {
+        loop {
+            let addrs = self.listen_addrs();
+            let listeners = self.bind_all(&addrs);
+            let port = listeners.first().and_then(|l| l.local_addr().ok()).map(|a| a.port());
+            let problem = if addrs.is_empty() {
+                Some("This computer isn't on a local network.")
+            } else if listeners.is_empty() {
+                Some("LinkLane can't listen on the network.")
+            } else {
+                None
             };
-            let port = listener.local_addr().map(|a| a.port()).unwrap_or(wanted);
-            log::info!("devices: listening on port {port}");
-            *service.listening_port.lock().unwrap() = Some(port);
-            {
-                let mut discovery = service.discovery.lock().unwrap();
-                match discovery.as_mut() {
-                    Some(d) => {
-                        if let Err(e) = d.set_port(port, &service.me.id, &service.name()) {
-                            log::warn!("devices: mDNS announce failed: {e}");
-                        }
-                    }
-                    None if service.testing => {}
-                    None => match Discovery::start(&service, port) {
-                        Ok(d) => *discovery = Some(d),
-                        Err(e) => log::warn!("devices: mDNS unavailable: {e}"),
-                    },
+            self.listening(port, problem);
+
+            // Dropping the set stops these listeners (not the connections
+            // they handed on).
+            let mut serving = tokio::task::JoinSet::new();
+            for listener in listeners {
+                serving.spawn(self.clone().serve(listener));
+            }
+            let key = |addrs: &[net::LanAddr]| {
+                let mut key: Vec<_> = addrs.iter().map(|a| (a.ip, a.index)).collect();
+                key.sort();
+                key
+            };
+            loop {
+                tokio::time::sleep(ADDR_CHECK_INTERVAL).await;
+                if key(&self.listen_addrs()) != key(&addrs) {
+                    log::info!("devices: the network changed, listening again");
+                    break;
                 }
             }
-            service.hooks.changed();
-            service.serve(listener).await;
-        });
-        *self.listener.lock().unwrap() = Some(task);
+        }
+    }
+
+    /// Binds every address on the chosen port, or, when that is taken, all
+    /// on one free port.
+    fn bind_all(&self, addrs: &[net::LanAddr]) -> Vec<TcpListener> {
+        let wanted = self.port();
+        match addrs.iter().map(|a| net::listen_on(a, wanted)).collect::<io::Result<Vec<_>>>() {
+            Ok(listeners) => return listeners,
+            Err(e) => log::warn!("devices: port {wanted} unavailable ({e}), using a free one"),
+        }
+        let Some((first, rest)) = addrs.split_first() else {
+            return Vec::new();
+        };
+        let first = match net::listen_on(first, 0) {
+            Ok(listener) => listener,
+            Err(e) => {
+                log::warn!("devices: can't listen on {}: {e}", first.ip);
+                return Vec::new();
+            }
+        };
+        let port = first.local_addr().map(|a| a.port()).unwrap_or(0);
+        let mut listeners = vec![first];
+        for addr in rest {
+            match net::listen_on(addr, port) {
+                Ok(listener) => listeners.push(listener),
+                Err(e) => log::warn!("devices: can't listen on {}:{port}: {e}", addr.ip),
+            }
+        }
+        listeners
+    }
+
+    /// Records where this device listens and announces it.
+    fn listening(self: &Arc<Self>, port: Option<u16>, problem: Option<&str>) {
+        match port {
+            Some(port) => log::info!("devices: listening on port {port}"),
+            None => log::warn!("devices: not listening: {}", problem.unwrap_or("?")),
+        }
+        *self.listening_port.lock().unwrap() = port;
+        *self.listen_problem.lock().unwrap() = problem.map(String::from);
+        if let Some(port) = port {
+            let mut discovery = self.discovery.lock().unwrap();
+            match discovery.as_mut() {
+                Some(d) => {
+                    if let Err(e) = d.set_port(port, &self.me.id, &self.name()) {
+                        log::warn!("devices: mDNS announce failed: {e}");
+                    }
+                }
+                None if self.testing => {}
+                None => match Discovery::start(self, port) {
+                    Ok(d) => *discovery = Some(d),
+                    Err(e) => log::warn!("devices: mDNS unavailable: {e}"),
+                },
+            }
+        }
+        self.hooks.changed();
     }
 
     pub fn my_id(&self) -> &str {
@@ -294,6 +371,7 @@ impl Service {
             name: self.name(),
             port: store.port.unwrap_or(DEFAULT_PORT),
             listening_port: *self.listening_port.lock().unwrap(),
+            listen_problem: self.listen_problem.lock().unwrap().clone(),
             linked,
             nearby,
         }
@@ -556,6 +634,9 @@ impl Service {
         }
     }
 
+    /// Whether a connection that came in on `local` may be handled: the
+    /// listeners only take local-network addresses, but an address can move
+    /// to another adapter after it was bound.
     fn accepts(&self, local: SocketAddr) -> bool {
         (self.testing && local.ip().is_loopback()) || net::accepts_local(local.ip(), &net::lan_addrs())
     }
