@@ -225,15 +225,18 @@ fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
 /// The order to try a device's addresses in, from all its mDNS records
 /// (`records`, each a list of addresses). The record with the address that
 /// worked last (`last`) goes first, with that address first; then records
-/// whose best address is on a shared subnet. The records take turns, up to
-/// `max` addresses in all, so one record with made-up addresses can't crowd
-/// out the real one: each gets its share.
+/// whose best address is on a shared subnet; otherwise the given order. The
+/// records take turns, with at most `per_record` addresses each when there
+/// are several (a lone record may use all `max`), so one record with
+/// made-up addresses can't crowd out the real one.
 pub fn dial_plan_records(
     records: &[Vec<SocketAddrV4>],
     last: Option<SocketAddrV4>,
     lan: &[LanAddr],
+    per_record: usize,
     max: usize,
 ) -> Vec<(SocketAddrV4, Option<LanAddr>)> {
+    let per_record = if records.len() > 1 { per_record } else { max };
     let mut plans: Vec<Vec<(SocketAddrV4, Option<LanAddr>)>> = records
         .iter()
         .map(|addrs| {
@@ -242,6 +245,7 @@ pub fn dial_plan_records(
                 let worked = plan.remove(i);
                 plan.insert(0, worked);
             }
+            plan.truncate(per_record);
             plan
         })
         .collect();
@@ -424,18 +428,28 @@ mod tests {
         // A record full of made-up addresses doesn't crowd out the real one.
         let fake: Vec<_> = (1..=6).map(|i| at([10, 9, 9, i])).collect();
         let real = vec![at([172, 16, 0, 9]), at([192, 168, 1, 30])];
-        let plan = dial_plan_records(&[fake.clone(), real.clone()], None, std::slice::from_ref(&wifi), 4);
+        let plan = dial_plan_records(&[fake.clone(), real.clone()], None, std::slice::from_ref(&wifi), 2, 4);
         let addrs: Vec<_> = plan.iter().map(|(a, _)| *a).collect();
         // The real record's shared-subnet address goes first.
         assert_eq!(addrs, [at([192, 168, 1, 30]), at([10, 9, 9, 1]), at([172, 16, 0, 9]), at([10, 9, 9, 2])]);
         assert_eq!(plan[0].1, Some(wifi.clone()));
+        // With a short real record, the made-up one still gets only its share.
+        let plan = dial_plan_records(&[fake.clone(), vec![at([172, 16, 0, 9])]], None, &[], 2, 4);
+        assert_eq!(plan.len(), 3);
+        // Four made-up records that come first don't keep out the one that
+        // worked last.
+        let fakes: Vec<Vec<_>> = (1..=4).map(|i| vec![at([10, 9, i, 1]), at([10, 9, i, 2])]).collect();
+        let mut all = fakes.clone();
+        all.push(real.clone());
+        let plan = dial_plan_records(&all, Some(at([172, 16, 0, 9])), &[], 2, 4);
+        assert_eq!(plan[0].0, at([172, 16, 0, 9]));
 
         // The address that worked last, and its record, go first.
-        let plan = dial_plan_records(&[real.clone(), fake.clone()], Some(at([10, 9, 9, 5])), &[wifi], 4);
+        let plan = dial_plan_records(&[real.clone(), fake.clone()], Some(at([10, 9, 9, 5])), &[wifi], 2, 4);
         assert_eq!(plan[0].0, at([10, 9, 9, 5]));
         assert_eq!(plan[1].0, at([192, 168, 1, 30]));
         // One record alone gets every turn.
-        assert_eq!(dial_plan_records(std::slice::from_ref(&fake), None, &[], 4).len(), 4);
+        assert_eq!(dial_plan_records(std::slice::from_ref(&fake), None, &[], 2, 4).len(), 4);
     }
 
     #[test]

@@ -61,6 +61,9 @@ const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// At most this many addresses are tried per connection, within this time,
 /// so made-up mDNS records can't hold up a send for long.
 const MAX_DIAL_ADDRS: usize = 4;
+/// At most this many from one mDNS record when there are several, so one
+/// record can't take most of the tries (a lone record may use them all).
+const MAX_DIAL_ADDRS_PER_RECORD: usize = 2;
 const DIAL_BUDGET: Duration = Duration::from_secs(8);
 const NO_ANSWER: &str = "It didn't answer in time.";
 const OTHER_VERSION: &str = "Update LinkLane on both devices to the same version.";
@@ -821,20 +824,22 @@ impl Service {
 
     /// The addresses to try for the device `id`, best first, taken in turn
     /// from each of its mDNS records (see `net::dial_plan_records`). Capped,
-    /// so records with made-up addresses can't stall a send for long.
+    /// so records with made-up addresses can't stall a send for long. Records
+    /// that rank the same are shuffled, so made-up ones can't always go
+    /// first by picking names that sort first.
     fn dial_plan(&self, id: &str) -> Vec<(SocketAddrV4, Option<net::LanAddr>)> {
-        let mut records: Vec<(String, Vec<SocketAddrV4>)> = self
+        use rand::seq::SliceRandom;
+        let mut records: Vec<Vec<SocketAddrV4>> = self
             .peers
             .lock()
             .unwrap()
-            .iter()
-            .filter(|(_, p)| p.id == id)
-            .map(|(key, p)| (key.clone(), p.addrs.iter().map(|ip| SocketAddrV4::new(*ip, p.port)).collect()))
+            .values()
+            .filter(|p| p.id == id)
+            .map(|p| p.addrs.iter().map(|ip| SocketAddrV4::new(*ip, p.port)).collect())
             .collect();
-        records.sort();
-        let records: Vec<Vec<SocketAddrV4>> = records.into_iter().map(|(_, addrs)| addrs).collect();
+        records.shuffle(&mut rand::thread_rng());
         let last = self.last_good.lock().unwrap().get(id).copied();
-        net::dial_plan_records(&records, last, &self.lan_addrs(), MAX_DIAL_ADDRS)
+        net::dial_plan_records(&records, last, &self.lan_addrs(), MAX_DIAL_ADDRS_PER_RECORD, MAX_DIAL_ADDRS)
     }
 
     // ---- Outgoing ----
