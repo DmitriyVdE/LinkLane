@@ -14,6 +14,7 @@ const button =
   "rounded-md px-3 py-1.5 text-sm font-medium disabled:opacity-50";
 const primary = `${button} bg-blue-500 text-white hover:bg-blue-600 active:bg-blue-700`;
 const secondary = `${button} bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600`;
+const danger = `${button} bg-red-50 text-red-600 hover:bg-red-100 dark:bg-red-900/30 dark:text-red-400 dark:hover:bg-red-900/50`;
 
 export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | null }) {
   const { devices } = useDevices();
@@ -24,6 +25,9 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   // the code it shows.
   const [linking, setLinking] = useState<{ device: DeviceView; stage: "asking" | "code" } | null>(null);
   const attempt = useRef(0);
+  // Asked inline: `window.confirm()` returns false without asking in macOS'
+  // web view, so Unlink would never run there.
+  const [confirmUnlink, setConfirmUnlink] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -111,9 +115,8 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   };
 
   const unlink = async (device: DeviceView) => {
-    if (confirm(`Unlink ${device.name}? Links can't be sent between the two anymore.`)) {
-      await invoke("unlink_device", { id: device.id }).catch((err) => setError(String(err)));
-    }
+    setConfirmUnlink(null);
+    await invoke("unlink_device", { id: device.id }).catch((err) => setError(String(err)));
   };
 
   return (
@@ -226,18 +229,39 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
         ) : (
           <ul className="mt-3 space-y-2">
             {devices.linked.map((device) => (
-              <li key={device.id} className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-sm">
-                  <span
-                    className={`size-2 rounded-full ${device.online ? "bg-green-500" : "bg-gray-300 dark:bg-gray-600"}`}
-                    title={device.online ? "Online" : "Not found on this network"}
-                  />
-                  {device.name}
-                  {!device.online && <span className="text-xs text-gray-500 dark:text-gray-400">offline</span>}
-                </span>
-                <button onClick={() => unlink(device)} className={secondary} type="button">
-                  Unlink
-                </button>
+              <li key={device.id}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2 text-sm">
+                    <span
+                      className={`size-2 shrink-0 rounded-full ${device.online ? "bg-green-500" : "bg-gray-300 dark:bg-gray-600"}`}
+                      title={device.online ? "Online" : "Not found on this network"}
+                    />
+                    <span className="truncate">{device.name}</span>
+                    {!device.online && <span className="text-xs text-gray-500 dark:text-gray-400">offline</span>}
+                  </span>
+                  {confirmUnlink === device.id ? (
+                    <span className="flex shrink-0 gap-2">
+                      <button onClick={() => unlink(device)} className={danger} type="button">
+                        Unlink
+                      </button>
+                      <button onClick={() => setConfirmUnlink(null)} className={secondary} type="button">
+                        Keep
+                      </button>
+                    </span>
+                  ) : (
+                    <button onClick={() => setConfirmUnlink(device.id)} className={secondary} type="button">
+                      Unlink
+                    </button>
+                  )}
+                </div>
+                {confirmUnlink === device.id && (
+                  <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    Links can't be sent between this computer and {device.name} anymore.{" "}
+                    {device.online
+                      ? `${device.name} is told now.`
+                      : `${device.name} is offline, so it finds out the next time it sends a link here.`}
+                  </p>
+                )}
               </li>
             ))}
           </ul>
