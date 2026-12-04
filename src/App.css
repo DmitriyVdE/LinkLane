@@ -5,3 +5,22 @@ button {
     cursor: pointer;
   }
 }
+
+/* WebView2 on Windows draws the classic scrollbar with arrow buttons; give
+   the picker list a slim one instead. macOS keeps its overlay scrollbar. */
+.windows .picker-list::-webkit-scrollbar {
+  width: 6px;
+}
+.windows .picker-list::-webkit-scrollbar-button {
+  display: none;
+}
+.windows .picker-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.windows .picker-list::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: rgb(156 163 175 / 0.5);
+}
+.windows .picker-list::-webkit-scrollbar-thumb:hover {
+  background: rgb(156 163 175 / 0.8);
+}
