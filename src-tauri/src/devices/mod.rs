@@ -819,26 +819,22 @@ impl Service {
         }
     }
 
-    /// The addresses to try for the device `id`, best first: the one that
-    /// worked last (if still announced), then those on a subnet this
-    /// computer is on. Capped, so records with made-up addresses can't stall
-    /// a send for long.
+    /// The addresses to try for the device `id`, best first, taken in turn
+    /// from each of its mDNS records (see `net::dial_plan_records`). Capped,
+    /// so records with made-up addresses can't stall a send for long.
     fn dial_plan(&self, id: &str) -> Vec<(SocketAddrV4, Option<net::LanAddr>)> {
-        let mut addrs: Vec<SocketAddrV4> = Vec::new();
-        for peer in self.peers.lock().unwrap().values().filter(|p| p.id == id) {
-            addrs.extend(peer.addrs.iter().map(|ip| SocketAddrV4::new(*ip, peer.port)));
-        }
-        let mut seen = std::collections::HashSet::new();
-        addrs.retain(|a| seen.insert(*a));
-        if let Some(last) = self.last_good.lock().unwrap().get(id) {
-            if let Some(i) = addrs.iter().position(|a| a == last) {
-                let last = addrs.remove(i);
-                addrs.insert(0, last);
-            }
-        }
-        let mut plan = net::dial_plan(&addrs, &self.lan_addrs());
-        plan.truncate(MAX_DIAL_ADDRS);
-        plan
+        let mut records: Vec<(String, Vec<SocketAddrV4>)> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.id == id)
+            .map(|(key, p)| (key.clone(), p.addrs.iter().map(|ip| SocketAddrV4::new(*ip, p.port)).collect()))
+            .collect();
+        records.sort();
+        let records: Vec<Vec<SocketAddrV4>> = records.into_iter().map(|(_, addrs)| addrs).collect();
+        let last = self.last_good.lock().unwrap().get(id).copied();
+        net::dial_plan_records(&records, last, &self.lan_addrs(), MAX_DIAL_ADDRS)
     }
 
     // ---- Outgoing ----

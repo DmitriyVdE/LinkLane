@@ -181,6 +181,51 @@ fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
+/// The order to try a device's addresses in, from all its mDNS records
+/// (`records`, each a list of addresses). The record with the address that
+/// worked last (`last`) goes first, with that address first; then records
+/// whose best address is on a shared subnet. The records take turns, up to
+/// `max` addresses in all, so one record with made-up addresses can't crowd
+/// out the real one: each gets its share.
+pub fn dial_plan_records(
+    records: &[Vec<SocketAddrV4>],
+    last: Option<SocketAddrV4>,
+    lan: &[LanAddr],
+    max: usize,
+) -> Vec<(SocketAddrV4, Option<LanAddr>)> {
+    let mut plans: Vec<Vec<(SocketAddrV4, Option<LanAddr>)>> = records
+        .iter()
+        .map(|addrs| {
+            let mut plan = dial_plan(addrs, lan);
+            if let Some(i) = plan.iter().position(|(a, _)| Some(*a) == last) {
+                let worked = plan.remove(i);
+                plan.insert(0, worked);
+            }
+            plan
+        })
+        .collect();
+    // Stable, so records keep their order otherwise.
+    plans.sort_by_key(|plan| {
+        let worked = plan.first().is_some_and(|(a, _)| Some(*a) == last);
+        let shared = plan.first().is_some_and(|(_, via)| via.is_some());
+        (!worked, !shared)
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let longest = plans.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..longest {
+        for plan in &plans {
+            if let Some(entry) = plan.get(turn) {
+                if seen.insert(entry.0) {
+                    out.push(entry.clone());
+                }
+            }
+        }
+    }
+    out.truncate(max);
+    out
+}
+
 /// Whether a connection from `remote` that came in on `local` (our side of
 /// it) arrived over a local-network adapter, from that adapter's subnet.
 /// Connections over a VPN tunnel, or routed in from elsewhere, are dropped.
@@ -305,6 +350,27 @@ mod tests {
         assert_eq!(plan[0], (at([10, 0, 3, 4]), Some(eth)));
         assert_eq!(plan[1], (at([192, 168, 1, 30]), Some(wifi)));
         assert_eq!(plan[2], (at([172, 16, 0, 9]), None));
+    }
+
+    #[test]
+    fn takes_addresses_from_each_record_in_turn() {
+        let wifi = lan("en0", [192, 168, 1, 20], [255, 255, 255, 0]);
+        let at = |ip: [u8; 4]| SocketAddrV4::new(ip.into(), 47821);
+        // A record full of made-up addresses doesn't crowd out the real one.
+        let fake: Vec<_> = (1..=6).map(|i| at([10, 9, 9, i])).collect();
+        let real = vec![at([172, 16, 0, 9]), at([192, 168, 1, 30])];
+        let plan = dial_plan_records(&[fake.clone(), real.clone()], None, &[wifi.clone()], 4);
+        let addrs: Vec<_> = plan.iter().map(|(a, _)| *a).collect();
+        // The real record's shared-subnet address goes first.
+        assert_eq!(addrs, [at([192, 168, 1, 30]), at([10, 9, 9, 1]), at([172, 16, 0, 9]), at([10, 9, 9, 2])]);
+        assert_eq!(plan[0].1, Some(wifi.clone()));
+
+        // The address that worked last, and its record, go first.
+        let plan = dial_plan_records(&[real.clone(), fake.clone()], Some(at([10, 9, 9, 5])), &[wifi], 4);
+        assert_eq!(plan[0].0, at([10, 9, 9, 5]));
+        assert_eq!(plan[1].0, at([192, 168, 1, 30]));
+        // One record alone gets every turn.
+        assert_eq!(dial_plan_records(&[fake.clone()], None, &[], 4).len(), 4);
     }
 
     #[test]
