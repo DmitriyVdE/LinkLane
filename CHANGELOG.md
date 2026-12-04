@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its icon, and opens links in it, private windows included. Press Ctrl+C to
   copy the link. Opening a link in the background is macOS only.
 
+## [0.3.1] - 2026-12-04
+
 ### Fixed
 
 - **The first link after LinkLane starts opens.** When a link started

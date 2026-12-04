@@ -1,7 +1,7 @@
 {
   "name": "linklane",
   "description": "Every link finds its lane to the right browser",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
