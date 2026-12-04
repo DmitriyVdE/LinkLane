@@ -1,4 +1,3 @@
-use std::process::Command;
 use tauri::State;
 
 use crate::apps::known_apps;
@@ -33,107 +32,38 @@ pub fn launch_browser(
     }
 
     let known = known_apps();
+    let known_app = known.get(app_name.as_str());
 
-    let mut args: Vec<String> = vec!["-a".to_string(), app_name.clone()];
-
-    if is_background {
-        args.push("--background".to_string());
-    }
-
-    if is_private {
-        if let Some(app) = known.get(app_name.as_str()) {
-            if let Some(private_arg) = app.private_arg {
-                args.push("--new".to_string());
-                args.push("--args".to_string());
-                args.push(private_arg.to_string());
-            }
-        }
-    }
-
-    // URL must come last (after private-mode flags)
-    let final_url = if let Some(app) = known.get(app_name.as_str()) {
-        if let Some(convert) = app.convert_url {
-            convert(&url)
-        } else {
-            url
-        }
+    let private_arg = if is_private {
+        known_app.and_then(|app| app.private_arg)
     } else {
-        url
+        None
     };
-    args.push(final_url);
 
-    Command::new("open")
-        .args(&args)
-        .spawn()
-        .ok();
+    let final_url = match known_app.and_then(|app| app.convert_url) {
+        Some(convert) => convert(&url),
+        None => url,
+    };
+
+    crate::platform::launch(&app_name, &final_url, private_arg, is_background);
 
     Ok(())
 }
 
 #[tauri::command]
-pub fn copy_url_to_clipboard(url: String) -> bool {
-    let result = Command::new("pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .spawn();
-
-    match result {
-        Ok(mut child) => {
-            use std::io::Write;
-            if let Some(ref mut stdin) = child.stdin {
-                stdin.write_all(url.as_bytes()).ok();
-            }
-            child.wait().is_ok()
-        }
-        Err(_) => false,
-    }
+pub fn copy_url_to_clipboard(app: tauri::AppHandle, url: String) -> bool {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    app.clipboard().write_text(url).is_ok()
 }
 
 #[tauri::command]
 pub fn is_default_browser() -> bool {
-    log::debug!("is_default_browser: checking default HTTP handler via swift");
-
-    let output = Command::new("swift")
-        .args([
-            "-e",
-            r#"import AppKit; if let u = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "http://eliostruyf.com")!), let b = Bundle(url: u)?.bundleIdentifier { print(b) } else { print("") }"#,
-        ])
-        .output();
-
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let handler = stdout.trim();
-            log::debug!("is_default_browser: current handler = {:?}", handler);
-            let result = handler == "com.eliostruyf.linklane";
-            log::debug!("is_default_browser: result = {}", result);
-            result
-        }
-        Err(e) => {
-            log::debug!("is_default_browser: swift command failed: {}", e);
-            false
-        }
-    }
+    crate::platform::is_default_browser()
 }
 
 #[tauri::command]
 pub fn set_as_default_browser() {
-    // Try the CoreServices API (works on older macOS, shows confirmation dialog on Ventura+)
-    Command::new("swift")
-        .args([
-            "-e",
-            r#"import CoreServices
-LSSetDefaultHandlerForURLScheme("http" as CFString, "com.eliostruyf.linklane" as CFString)
-LSSetDefaultHandlerForURLScheme("https" as CFString, "com.eliostruyf.linklane" as CFString)"#,
-        ])
-        .output()
-        .ok();
-
-    // Also open System Settings to the Desktop & Dock pane where "Default web browser" lives
-    // This ensures the user can confirm the selection on modern macOS
-    Command::new("open")
-        .arg("x-apple.systempreferences:com.apple.Desktop-Settings.extension")
-        .spawn()
-        .ok();
+    crate::platform::set_as_default_browser();
 }
 
 #[tauri::command]
