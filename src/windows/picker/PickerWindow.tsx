@@ -45,7 +45,8 @@ export default function PickerWindow() {
           }, 3000);
         }
       } finally {
-        setSendingTo(null);
+        // A new link may have come in and started its own send meanwhile.
+        if (shownLink.current === link) setSendingTo(null);
       }
     },
     [url, sendingTo],
@@ -53,6 +54,8 @@ export default function PickerWindow() {
 
   const handleUrlOpened = useCallback((payload: string) => {
     shownLink.current++;
+    // A send for the previous link mustn't block this one.
+    setSendingTo(null);
     setUrl(payload);
     setNoUrlMessage("");
     setFocusedIndex(0);
