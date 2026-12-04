@@ -686,7 +686,7 @@ impl Service {
                 .await
                 .map_err(|e| friendly(&e))?;
             let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
-                Ok(Ok(Msg::Hello { v, name })) if v == wire::VERSION => clean_name(&name),
+                Ok(Ok(Msg::Hello { v, name })) if v == wire::VERSION => peer_name(&name),
                 Ok(Ok(Msg::Hello { .. })) => return Err(OTHER_VERSION.into()),
                 Ok(Ok(Msg::Error { message })) => return Err(message),
                 Ok(Ok(_)) => return Err("Unexpected answer.".into()),
@@ -883,7 +883,7 @@ impl Service {
         // authenticated connection.
         send(&mut tls, &Msg::Hello { v: wire::VERSION, name: self.name() }).await?;
         let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
-            Msg::Hello { v, name } if v == wire::VERSION => clean_name(&name),
+            Msg::Hello { v, name } if v == wire::VERSION => peer_name(&name),
             Msg::Hello { .. } => return reply_error(&mut tls, OTHER_VERSION).await,
             _ => return reply_error(&mut tls, "Unexpected message.").await,
         };
@@ -1022,6 +1022,16 @@ pub(crate) fn clean_name(raw: &str) -> String {
         name.push_str(&word);
     }
     name
+}
+
+/// The name another device gave in its hello, cleaned, or a stand-in.
+fn peer_name(raw: &str) -> String {
+    let name = clean_name(raw);
+    if name.is_empty() {
+        "Unnamed computer".into()
+    } else {
+        name
+    }
 }
 
 /// Bidi controls and invisible characters that have no place in a name.

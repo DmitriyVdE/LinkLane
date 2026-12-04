@@ -52,6 +52,7 @@ pub fn is_lan_interface(intf: &Interface) -> bool {
 
 /// Descriptions of Windows VPN and virtual adapters whose type says
 /// "Ethernet" (TAP-based VPNs, ZeroTier, Hyper-V's virtual switch, ...).
+#[cfg_attr(not(windows), allow(dead_code))]
 const TUNNEL_DESCRIPTIONS: &[&str] = &[
     "tap-windows", "wintun", "wireguard", "tailscale", "zerotier", "openvpn", "nordlynx", "vpn",
     "anyconnect", "fortinet", "pangp", "hyper-v virtual ethernet",
@@ -59,6 +60,7 @@ const TUNNEL_DESCRIPTIONS: &[&str] = &[
 
 /// Whether a Windows adapter is a VPN or tunnel, by its type (`IfType`),
 /// tunnel type and description rather than its name.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_tunnel_adapter(if_type: u32, is_tunnel_type: bool, description: &str) -> bool {
     const IF_TYPE_PROP_VIRTUAL: u32 = 53; // WireGuard, Wintun (Tailscale, NordLynx)
     const IF_TYPE_PPP: u32 = 23;
