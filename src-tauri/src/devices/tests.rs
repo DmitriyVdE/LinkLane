@@ -207,6 +207,78 @@ async fn listens_on_the_chosen_port_or_a_free_one() {
     assert!(d.service.set_port(Some(80)).is_err());
 }
 
+fn loopback(ip: [u8; 4], index: Option<u32>) -> net::LanAddr {
+    net::LanAddr { name: "lo".into(), ip: ip.into(), netmask: [255, 0, 0, 0].into(), index }
+}
+
+/// Lets the listeners look at the addresses now, and waits until they did.
+async fn check_addrs(d: &Device) {
+    let checks = || d.service.addr_checks.load(std::sync::atomic::Ordering::SeqCst);
+    let before = checks();
+    d.service.recheck.notify_one();
+    assert!(eventually(|| checks() > before).await);
+}
+
+fn accepts_on(ip: [u8; 4], port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_secs(1)).is_ok()
+}
+
+#[tokio::test]
+async fn keeps_its_port_when_the_network_changes() {
+    let d = device("Mac").await;
+    let listening = || *d.service.listening_port.lock().unwrap();
+    let port = closed_port();
+    d.service.set_port(Some(port)).unwrap();
+    assert!(eventually(|| listening() == Some(port)).await);
+
+    // The same address on another adapter: the old listener is closed
+    // before the new one binds the port.
+    for index in [1, 2] {
+        *d.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 1], Some(index))]);
+        check_addrs(&d).await;
+        assert_eq!(listening(), Some(port));
+        assert!(accepts_on([127, 0, 0, 1], port));
+    }
+}
+
+#[tokio::test]
+async fn an_address_that_fails_leaves_the_others_listening() {
+    let d = device("Mac").await;
+    let listening = || *d.service.listening_port.lock().unwrap();
+    // 192.0.2.1 isn't on this computer, so it can't be bound.
+    *d.service.test_addrs.lock().unwrap() =
+        Some(vec![loopback([192, 0, 2, 1], None), loopback([127, 0, 0, 1], None)]);
+    let port = closed_port();
+    d.service.set_port(Some(port)).unwrap();
+    assert!(eventually(|| listening() == Some(port)).await);
+    assert!(accepts_on([127, 0, 0, 1], port));
+}
+
+/// An address whose port is taken stays on the chosen port (the others
+/// keep listening on it) and is tried again at the next check. (macOS has
+/// no 127.0.0.2 without setup.)
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn tries_a_taken_address_again() {
+    let d = device("Mac").await;
+    let listening = || *d.service.listening_port.lock().unwrap();
+    let port = closed_port();
+    // Bound but not listening: takes the port without accepting.
+    let blocker = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    blocker.bind(&SocketAddr::from(([127, 0, 0, 2], port)).into()).unwrap();
+    *d.service.test_addrs.lock().unwrap() =
+        Some(vec![loopback([127, 0, 0, 1], None), loopback([127, 0, 0, 2], None)]);
+    d.service.set_port(Some(port)).unwrap();
+    assert!(eventually(|| listening() == Some(port)).await);
+    assert!(!accepts_on([127, 0, 0, 2], port));
+
+    drop(blocker);
+    check_addrs(&d).await;
+    assert_eq!(listening(), Some(port));
+    assert!(accepts_on([127, 0, 0, 2], port));
+    assert!(accepts_on([127, 0, 0, 1], port));
+}
+
 #[test]
 fn cleans_device_names() {
     assert_eq!(clean_name("  Mac\u{202E}Book \n Pro\t "), "MacBook Pro");

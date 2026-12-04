@@ -219,6 +219,12 @@ pub struct Service {
     listen_problem: Mutex<Option<String>>,
     /// Limits the connections handled at once.
     handlers: Arc<tokio::sync::Semaphore>,
+    /// Wakes the listeners to check the addresses now (tests).
+    recheck: Arc<tokio::sync::Notify>,
+    /// Address checks done (tests).
+    addr_checks: std::sync::atomic::AtomicUsize,
+    /// Tests: the addresses to listen on instead of 127.0.0.1.
+    test_addrs: Mutex<Option<Vec<net::LanAddr>>>,
     /// Tests: listen on 127.0.0.1 and stay off mDNS.
     testing: bool,
     /// Tests: take connections on 127.0.0.1 (normal use refuses them).
@@ -254,6 +260,9 @@ impl Service {
             listening_port: Mutex::new(None),
             listen_problem: Mutex::new(None),
             handlers: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            recheck: Arc::new(tokio::sync::Notify::new()),
+            addr_checks: std::sync::atomic::AtomicUsize::new(0),
+            test_addrs: Mutex::new(None),
             testing,
             allow_loopback: std::sync::atomic::AtomicBool::new(testing),
         }))
@@ -437,6 +446,9 @@ impl Service {
     /// loopback address in tests).
     fn listen_addrs(&self) -> Vec<net::LanAddr> {
         if self.testing {
+            if let Some(addrs) = self.test_addrs.lock().unwrap().clone() {
+                return addrs;
+            }
             return vec![net::LanAddr {
                 name: "loopback".into(),
                 ip: Ipv4Addr::LOCALHOST,
@@ -448,81 +460,135 @@ impl Service {
     }
 
     /// Listens on every local-network address (not on all addresses, so
-    /// nothing gets in over a VPN tunnel), and starts over when the
-    /// addresses change, e.g. on another Wi-Fi network.
+    /// nothing gets in over a VPN tunnel), and follows the addresses as they
+    /// change, e.g. on another Wi-Fi network. Each address has its own
+    /// listener, so one that fails doesn't take the others down; it is tried
+    /// again at the next check.
     async fn run_listeners(service: Weak<Self>, run: u64) {
+        let Some(recheck) = service.upgrade().map(|s| s.recheck.clone()) else {
+            return;
+        };
+        let mut serving = Serving::default();
+        let mut port: Option<u16> = None;
+        let mut reported = None;
+        let mut first = true;
         loop {
             let Some(this) = service.upgrade() else {
                 return;
             };
             let addrs = this.listen_addrs();
-            let listeners = this.bind_all(&addrs);
-            let port = listeners.first().and_then(|l| l.local_addr().ok()).map(|a| a.port());
+            // Listeners whose address went away are closed (and waited for)
+            // before anything is bound, so their port is free again.
+            let gone: Vec<AddrKey> = serving
+                .0
+                .iter()
+                .filter(|(key, task)| task.is_finished() || !addrs.iter().any(|a| addr_key(a) == **key))
+                .map(|(key, _)| *key)
+                .collect();
+            if !gone.is_empty() {
+                log::info!("devices: the network changed, listening again");
+            }
+            for key in gone {
+                serving.stop(key).await;
+            }
+            if serving.0.is_empty() {
+                port = None;
+            }
+            let missing: Vec<net::LanAddr> = addrs
+                .iter()
+                .filter(|a| !serving.0.contains_key(&addr_key(a)))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let (bound_port, listeners) = this.bind(&missing, port, first).await;
+                port = bound_port;
+                for (addr, listener) in listeners {
+                    let task = tokio::spawn(Self::serve(service.clone(), listener));
+                    serving.0.insert(addr_key(&addr), task);
+                }
+            }
+            first = false;
             let problem = if addrs.is_empty() {
                 Some("This computer isn't on a local network.")
-            } else if listeners.is_empty() {
+            } else if serving.0.is_empty() {
                 Some("LinkLane can't listen on the network.")
             } else {
                 None
             };
-            this.listening(run, port, problem);
+            let port = if serving.0.is_empty() { None } else { port };
+            if reported != Some((port, problem)) {
+                reported = Some((port, problem));
+                this.listening(run, port, problem);
+            }
+            this.addr_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             drop(this);
 
-            // Dropping the set stops these listeners (not the connections
-            // they handed on).
-            let mut serving = tokio::task::JoinSet::new();
-            for listener in listeners {
-                serving.spawn(Self::serve(service.clone(), listener));
-            }
-            let key = |addrs: &[net::LanAddr]| {
-                let mut key: Vec<_> = addrs.iter().map(|a| (a.ip, a.index)).collect();
-                key.sort();
-                key
-            };
-            loop {
-                tokio::time::sleep(ADDR_CHECK_INTERVAL).await;
-                let Some(this) = service.upgrade() else {
-                    return;
-                };
-                if key(&this.listen_addrs()) != key(&addrs) {
-                    log::info!("devices: the network changed, listening again");
-                    break;
-                }
+            tokio::select! {
+                _ = tokio::time::sleep(ADDR_CHECK_INTERVAL) => {}
+                _ = recheck.notified() => {}
             }
         }
     }
 
-    /// Binds every address on the chosen port, or, when that is taken, all
-    /// on one free port.
-    fn bind_all(&self, addrs: &[net::LanAddr]) -> Vec<TcpListener> {
+    /// Binds `addrs` on `port`, or, when the run has no port yet, on the
+    /// chosen port; only when that is taken, on one free port for all.
+    /// Addresses that fail are left out (and tried again later). On a run's
+    /// first bind the previous run's listeners may still be closing, so a
+    /// taken port is tried a few more times first.
+    async fn bind(
+        &self,
+        addrs: &[net::LanAddr],
+        port: Option<u16>,
+        first: bool,
+    ) -> (Option<u16>, Vec<(net::LanAddr, TcpListener)>) {
+        if let Some(port) = port {
+            let (bound, _) = Self::bind_on(addrs, port);
+            return (Some(port), bound);
+        }
         let mut wanted = self.port();
         if self.testing && wanted == DEFAULT_PORT {
             // Never the port an installed LinkLane may use.
             wanted = 0;
         }
-        match addrs.iter().map(|a| net::listen_on(a, wanted)).collect::<io::Result<Vec<_>>>() {
-            Ok(listeners) => return listeners,
-            Err(e) => log::warn!("devices: port {wanted} unavailable ({e}), using a free one"),
-        }
-        let Some((first, rest)) = addrs.split_first() else {
-            return Vec::new();
-        };
-        let first = match net::listen_on(first, 0) {
-            Ok(listener) => listener,
-            Err(e) => {
-                log::warn!("devices: can't listen on {}: {e}", first.ip);
-                return Vec::new();
+        for attempt in 0.. {
+            let (bound, in_use) = Self::bind_on(addrs, wanted);
+            if let Some(port) = bound_port(&bound) {
+                return (Some(port), bound);
             }
-        };
-        let port = first.local_addr().map(|a| a.port()).unwrap_or(0);
-        let mut listeners = vec![first];
-        for addr in rest {
+            if !in_use {
+                return (None, bound);
+            }
+            if !first || attempt >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        log::warn!("devices: port {wanted} is taken, using a free one");
+        let (bound, _) = Self::bind_on(addrs, 0);
+        (bound_port(&bound), bound)
+    }
+
+    /// Binds each address on `port` (0: the first that binds picks a free
+    /// port for the rest). Also tells whether one failed because the port
+    /// is taken.
+    fn bind_on(addrs: &[net::LanAddr], mut port: u16) -> (Vec<(net::LanAddr, TcpListener)>, bool) {
+        let mut bound = Vec::new();
+        let mut in_use = false;
+        for addr in addrs {
             match net::listen_on(addr, port) {
-                Ok(listener) => listeners.push(listener),
-                Err(e) => log::warn!("devices: can't listen on {}:{port}: {e}", addr.ip),
+                Ok(listener) => {
+                    if port == 0 {
+                        port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+                    }
+                    bound.push((addr.clone(), listener));
+                }
+                Err(e) => {
+                    in_use |= e.kind() == io::ErrorKind::AddrInUse;
+                    log::warn!("devices: can't listen on {}:{port}: {e}", addr.ip);
+                }
             }
         }
-        listeners
+        (bound, in_use)
     }
 
     /// Records where this device listens and announces it.
@@ -1140,6 +1206,40 @@ async fn linger(tls: &mut Tls) {
 
 async fn reply_error(tls: &mut Tls, message: &str) -> io::Result<()> {
     send(tls, &Msg::Error { message: message.into() }).await
+}
+
+/// A listener's address: the same IP on another adapter is another one.
+type AddrKey = (Ipv4Addr, Option<u32>);
+
+fn addr_key(addr: &net::LanAddr) -> AddrKey {
+    (addr.ip, addr.index)
+}
+
+fn bound_port(bound: &[(net::LanAddr, TcpListener)]) -> Option<u16> {
+    bound.first().and_then(|(_, l)| l.local_addr().ok()).map(|a| a.port())
+}
+
+/// One run's listener tasks by address; dropping it stops them (not the
+/// connections they handed on).
+#[derive(Default)]
+struct Serving(HashMap<AddrKey, tokio::task::JoinHandle<()>>);
+
+impl Serving {
+    /// Stops one listener and waits until its socket is closed.
+    async fn stop(&mut self, key: AddrKey) {
+        if let Some(task) = self.0.remove(&key) {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        for task in self.0.values() {
+            task.abort();
+        }
+    }
 }
 
 impl Drop for Service {
