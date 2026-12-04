@@ -53,6 +53,9 @@ const OPENING_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(150);
 /// How often the listeners check whether the network changed.
 const ADDR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// How often an unlinked device that is online but didn't answer is tried
+/// again (it is also tried whenever mDNS reports it).
+const UNLINK_RETRY: Duration = Duration::from_secs(60);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// At most this many addresses are tried per connection, within this time,
@@ -204,6 +207,8 @@ pub struct Service {
     peers: Mutex<HashMap<String, Peer>>,
     /// The address each device was last reached on.
     last_good: Mutex<HashMap<String, SocketAddrV4>>,
+    /// Unlinked devices being told, or last tried, by id.
+    unlink_tries: Mutex<HashMap<String, UnlinkTry>>,
     hooks: Arc<dyn Hooks>,
     connector: TlsConnector,
     acceptor: TlsAcceptor,
@@ -255,6 +260,7 @@ impl Service {
             dir,
             peers: Mutex::new(HashMap::new()),
             last_good: Mutex::new(HashMap::new()),
+            unlink_tries: Mutex::new(HashMap::new()),
             hooks,
             connector,
             acceptor,
@@ -284,10 +290,15 @@ impl Service {
         self.update_running();
     }
 
-    /// Listening and mDNS run only while a device is linked or the Devices
-    /// tab is open, so a LinkLane that never links stays off the network.
+    /// Listening and mDNS run only while a device is linked, an unlinked
+    /// device still has to be told, or the Devices tab is open, so a
+    /// LinkLane that never links stays off the network.
     fn should_run(&self) -> bool {
-        *self.tab_open.lock().unwrap() || !self.store.lock().unwrap().linked.is_empty()
+        if *self.tab_open.lock().unwrap() {
+            return true;
+        }
+        let store = self.store.lock().unwrap();
+        !store.linked.is_empty() || store.has_unlinking(identity::now_secs())
     }
 
     fn running(&self) -> bool {
@@ -531,6 +542,9 @@ impl Service {
                 this.listening(run, port, problem);
             }
             this.addr_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !this.store.lock().unwrap().unlinking.is_empty() {
+                tauri::async_runtime::spawn(this.clone().retry_unlinks());
+            }
             drop(this);
 
             tokio::select! {
@@ -718,14 +732,22 @@ impl Service {
     /// another device's id can't push the real one out. mDNS isn't
     /// authenticated, so names from it are only shown for devices that
     /// aren't linked; a linked device's name comes from its hello.
-    pub(crate) fn set_peer(&self, key: String, peer: Peer) {
+    pub(crate) fn set_peer(self: &Arc<Self>, key: String, peer: Peer) {
         // A late mDNS event after going offline.
         if !self.running() {
             return;
         }
+        let id = peer.id.clone();
         let changed = self.peers.lock().unwrap().insert(key, peer.clone()) != Some(peer);
         if changed {
             self.hooks.changed();
+        }
+        // An unlinked device that was offline is back: tell it now.
+        if self.store.lock().unwrap().is_unlinking(&id, identity::now_secs()) {
+            let this = self.clone();
+            tauri::async_runtime::spawn(async move {
+                this.tell_unlinked(&id, true).await;
+            });
         }
     }
 
@@ -933,20 +955,87 @@ impl Service {
     }
 
     /// Forgets the device `id` and tells it, if it's online.
+    /// Unlinks the device `id` here and tells it. If it can't be told now
+    /// (it is offline), it is told when it shows up again, for up to
+    /// `UNLINK_PENDING_DAYS`; until then this device stays on the network.
     pub async fn unlink(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let saved = {
             let mut store = self.store.lock().unwrap();
-            store.unlink(id);
+            store.unlink_and_tell(id, identity::now_secs());
             self.save(&store)
         };
         self.hooks.changed();
-        if let Ok((mut tls, _)) = self.connect(id).await {
-            if send(&mut tls, &Msg::Unlink).await.is_ok() {
-                answer(&mut tls).await.ok();
-            }
-        }
+        self.tell_unlinked(id, true).await;
         self.update_running();
         saved
+    }
+
+    /// Tells the unlinked device `id` that it was unlinked, and forgets the
+    /// pending unlink once it knows. `now`: also if it was tried a moment
+    /// ago. Returns whether it was told.
+    async fn tell_unlinked(self: &Arc<Self>, id: &str, now: bool) -> bool {
+        {
+            let mut tries = self.unlink_tries.lock().unwrap();
+            if let Some(last) = tries.get(id) {
+                if last.busy || (!now && last.at.elapsed() < UNLINK_RETRY) {
+                    return false;
+                }
+            }
+            tries.insert(id.to_string(), UnlinkTry { busy: true, at: Instant::now() });
+        }
+        let told = async {
+            let (mut tls, _) = self.connect(id).await.ok()?;
+            send(&mut tls, &Msg::Unlink).await.ok()?;
+            answer(&mut tls).await.ok()
+        }
+        .await
+        .is_some();
+        self.unlink_tries.lock().unwrap().insert(id.to_string(), UnlinkTry { busy: false, at: Instant::now() });
+        if told {
+            log::info!("devices: told an unlinked device");
+            self.unlink_told(id);
+        }
+        told
+    }
+
+    /// The unlinked device `id` knows now (or no longer has to be told).
+    fn unlink_told(self: &Arc<Self>, id: &str) {
+        let dropped = {
+            let mut store = self.store.lock().unwrap();
+            let dropped = store.drop_unlinking(identity::now_secs(), Some(id));
+            if dropped {
+                self.save(&store).ok();
+            }
+            dropped
+        };
+        if dropped {
+            self.unlink_tries.lock().unwrap().remove(id);
+            self.update_running();
+        }
+    }
+
+    /// Run at every address check: drops unlinks that waited too long, and
+    /// tries again to tell unlinked devices that are online.
+    async fn retry_unlinks(self: Arc<Self>) {
+        let now = identity::now_secs();
+        let (expired, waiting) = {
+            let mut store = self.store.lock().unwrap();
+            let expired = store.drop_unlinking(now, None);
+            if expired {
+                self.save(&store).ok();
+            }
+            let waiting: Vec<String> = store.unlinking.iter().map(|p| p.id.clone()).collect();
+            (expired, waiting)
+        };
+        if expired {
+            self.update_running();
+        }
+        for id in waiting {
+            let online = self.peers.lock().unwrap().values().any(|p| p.id == id);
+            if online {
+                self.tell_unlinked(&id, false).await;
+            }
+        }
     }
 
     // ---- Incoming ----
@@ -1040,7 +1129,12 @@ impl Service {
         match tokio::time::timeout_at(opening, recv(&mut tls)).await?? {
             Msg::OpenLink { url } => {
                 if !linked {
-                    return send(&mut tls, &Msg::NotLinked).await;
+                    let sent = send(&mut tls, &Msg::NotLinked).await;
+                    if sent.is_ok() {
+                        // It unlinks itself on this answer.
+                        self.unlink_told(&peer_id);
+                    }
+                    return sent;
                 }
                 let Some(url) = web_url(&url) else {
                     return reply_error(&mut tls, "Only web links can be opened.").await;
@@ -1050,7 +1144,8 @@ impl Service {
                 send(&mut tls, &Msg::Ok).await
             }
             Msg::Unlink => {
-                if linked {
+                let unlinking = self.store.lock().unwrap().is_unlinking(&peer_id, identity::now_secs());
+                if linked || unlinking {
                     let mut store = self.store.lock().unwrap();
                     store.unlink(&peer_id);
                     self.save(&store).ok();
@@ -1236,6 +1331,12 @@ async fn linger(tls: &mut Tls) {
 
 async fn reply_error(tls: &mut Tls, message: &str) -> io::Result<()> {
     send(tls, &Msg::Error { message: message.into() }).await
+}
+
+/// Telling an unlinked device (`Service::tell_unlinked`).
+struct UnlinkTry {
+    busy: bool,
+    at: Instant,
 }
 
 /// A listener's address: the same IP on another adapter is another one.

@@ -259,7 +259,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
                     Links can't be sent between this computer and {device.name} anymore.{" "}
                     {device.online
                       ? `${device.name} is told now.`
-                      : `${device.name} is offline, so it finds out the next time it sends a link here.`}
+                      : `${device.name} is offline, so it's told when it's back on this network. This computer keeps trying for 30 days.`}
                   </p>
                 )}
               </li>

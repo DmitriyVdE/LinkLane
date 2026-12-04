@@ -151,6 +151,55 @@ async fn an_unlink_while_offline_reaches_the_other_side_later() {
     assert!(a.service.view().linked.is_empty());
 }
 
+/// The last link, unlinked while the other device is offline, and the tab
+/// closed: this side stays on the network until it has told the other one.
+#[tokio::test]
+async fn an_unlink_reaches_an_offline_device_when_it_shows_up() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    b.service.set_devices_tab(false);
+    // b goes away.
+    b.service.shutdown();
+    *b.service.listening_port.lock().unwrap() = None;
+    a.service.unlink(b.service.my_id()).await.unwrap();
+    a.service.set_devices_tab(false);
+    assert!(a.service.view().linked.is_empty());
+    assert!(a.service.running());
+    assert_eq!(identity::Store::load(&a.dir).unwrap().unlinking.len(), 1);
+    assert_eq!(b.service.view().linked.len(), 1);
+
+    // b comes back (still linked, so it goes online) and a sees it.
+    b.service.update_running();
+    let port = || *b.service.listening_port.lock().unwrap();
+    assert!(eventually(|| port().is_some()).await);
+    a.service.set_peer(
+        format!("{}.test", b.service.my_id()),
+        Peer { id: b.service.my_id().to_string(), name: "PC".into(), addrs: vec![Ipv4Addr::LOCALHOST], port: port().unwrap() },
+    );
+    assert!(eventually(|| b.service.view().linked.is_empty()).await);
+    assert!(eventually(|| !a.service.running() && !b.service.running()).await);
+    assert!(identity::Store::load(&a.dir).unwrap().unlinking.is_empty());
+}
+
+/// An unlinked device that sends a link first learns it from the answer,
+/// which also counts as telling it.
+#[tokio::test]
+async fn an_unlinked_device_that_sends_is_told_too() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    introduce(&b, &a);
+    link(&a, &b).await;
+    // a unlinks while it can't reach b.
+    let peers = std::mem::take(&mut *a.service.peers.lock().unwrap());
+    a.service.unlink(b.service.my_id()).await.unwrap();
+    assert!(a.service.store.lock().unwrap().is_unlinking(b.service.my_id(), identity::now_secs()));
+    assert!(b.service.send_link(a.service.my_id(), "https://example.com").await.is_err());
+    assert!(b.service.view().linked.is_empty());
+    assert!(a.service.store.lock().unwrap().unlinking.is_empty());
+    drop(peers);
+}
+
 #[tokio::test]
 async fn refuses_non_web_links() {
     let (a, b) = (device("Mac").await, device("PC").await);

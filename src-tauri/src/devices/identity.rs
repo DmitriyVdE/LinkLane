@@ -198,6 +198,25 @@ pub struct LinkedDevice {
     pub name: String,
 }
 
+/// A device unlinked here that couldn't be told yet (it was offline). It is
+/// told when it shows up again, for at most `UNLINK_PENDING_DAYS`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingUnlink {
+    pub id: String,
+    /// When it was unlinked, in seconds since 1970.
+    pub since: u64,
+}
+
+pub const UNLINK_PENDING_DAYS: u64 = 30;
+
+/// Now, in seconds since 1970.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// What `devices.json` holds.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Store {
@@ -209,6 +228,9 @@ pub struct Store {
     /// Port to listen on. `None`: the default.
     #[serde(default)]
     pub port: Option<u16>,
+    /// Unlinked devices still to be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinking: Vec<PendingUnlink>,
 }
 
 impl Store {
@@ -246,6 +268,7 @@ impl Store {
 
     /// Adds or renames a linked device.
     pub fn link(&mut self, id: &str, name: &str) {
+        self.unlinking.retain(|p| p.id != id);
         match self.linked.iter_mut().find(|d| d.id == id) {
             Some(device) => device.name = name.to_string(),
             None => self.linked.push(LinkedDevice {
@@ -255,8 +278,43 @@ impl Store {
         }
     }
 
+    /// Forgets a device, also an unlink still to be told.
     pub fn unlink(&mut self, id: &str) {
         self.linked.retain(|d| d.id != id);
+        self.unlinking.retain(|p| p.id != id);
+    }
+
+    /// Unlinks a device and remembers to tell it (`PendingUnlink`).
+    pub fn unlink_and_tell(&mut self, id: &str, now: u64) {
+        let was_linked = self.is_linked(id);
+        self.unlink(id);
+        if was_linked {
+            self.unlinking.push(PendingUnlink { id: id.to_string(), since: now });
+        }
+    }
+
+    /// Whether the device `id` still has to be told that it was unlinked.
+    pub fn is_unlinking(&self, id: &str, now: u64) -> bool {
+        self.unlinking.iter().any(|p| p.id == id && !p.expired(now))
+    }
+
+    /// Whether any unlink is still to be told.
+    pub fn has_unlinking(&self, now: u64) -> bool {
+        self.unlinking.iter().any(|p| !p.expired(now))
+    }
+
+    /// Drops unlinks that were told, or that waited too long. Returns
+    /// whether one was dropped.
+    pub fn drop_unlinking(&mut self, now: u64, told: Option<&str>) -> bool {
+        let before = self.unlinking.len();
+        self.unlinking.retain(|p| Some(p.id.as_str()) != told && !p.expired(now));
+        self.unlinking.len() != before
+    }
+}
+
+impl PendingUnlink {
+    fn expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.since) > UNLINK_PENDING_DAYS * 24 * 60 * 60
     }
 }
 
@@ -386,5 +444,31 @@ mod tests {
         assert!(store.is_linked("a"));
         store.unlink("a");
         assert!(!store.is_linked("a"));
+    }
+
+    #[test]
+    fn remembers_unlinks_to_tell_for_30_days() {
+        let day = 24 * 60 * 60;
+        let mut store = Store::default();
+        store.link("a", "Mac");
+        store.unlink_and_tell("a", 1000);
+        store.unlink_and_tell("never-linked", 1000);
+        assert!(!store.is_linked("a"));
+        assert!(store.is_unlinking("a", 1000 + 30 * day));
+        assert!(!store.is_unlinking("never-linked", 1000));
+        assert!(!store.has_unlinking(1000 + 31 * day));
+        // Kept on disk.
+        let dir = temp_dir("unlinking");
+        store.save(&dir).unwrap();
+        assert_eq!(Store::load(&dir).unwrap().unlinking, store.unlinking);
+        fs::remove_dir_all(&dir).ok();
+        // Told, expired, or linked again: dropped.
+        let mut told = store.clone();
+        assert!(told.drop_unlinking(1000, Some("a")) && told.unlinking.is_empty());
+        let mut old = store.clone();
+        assert!(old.drop_unlinking(1000 + 31 * day, None) && old.unlinking.is_empty());
+        let mut again = store.clone();
+        again.link("a", "Mac");
+        assert!(again.unlinking.is_empty());
     }
 }
