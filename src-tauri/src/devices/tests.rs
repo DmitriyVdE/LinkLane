@@ -161,7 +161,6 @@ async fn an_unlink_reaches_an_offline_device_when_it_shows_up() {
     b.service.set_devices_tab(false);
     // b goes away.
     b.service.shutdown();
-    *b.service.listening_port.lock().unwrap() = None;
     a.service.unlink(b.service.my_id()).await.unwrap();
     a.service.set_devices_tab(false);
     assert!(a.service.view().linked.is_empty());

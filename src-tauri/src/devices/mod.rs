@@ -313,8 +313,6 @@ impl Service {
                 log::info!("devices: nothing linked and the Devices tab is closed, going offline");
                 self.shutdown();
                 self.peers.lock().unwrap().clear();
-                *self.listening_port.lock().unwrap() = None;
-                *self.listen_problem.lock().unwrap() = None;
                 self.hooks.changed();
             }
             _ => {}
@@ -327,6 +325,10 @@ impl Service {
     pub fn shutdown(&self) {
         let mut run = self.run.lock().unwrap();
         *run += 1;
+        // Before `running()` turns false, and under the run lock, so no run
+        // sets them again.
+        *self.listening_port.lock().unwrap() = None;
+        *self.listen_problem.lock().unwrap() = None;
         if let Some(listener) = self.listener.lock().unwrap().take() {
             listener.abort();
         }
