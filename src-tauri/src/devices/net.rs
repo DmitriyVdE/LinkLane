@@ -93,14 +93,16 @@ mod windows_tunnels {
 
     /// Whether the adapter (by its GUID name, `Interface::adapter_name`) is
     /// a VPN or tunnel.
+    /// Only asked for adapters with an IPv4 address (`is_lan_interface`
+    /// checks that first), which Windows lists.
     pub fn is_tunnel(adapter_name: &str) -> bool {
-        adapters(adapter_name).get(adapter_name).copied().unwrap_or(false)
+        lookup(adapter_name).unwrap_or(false)
     }
 
-    /// The adapter list, looked at again when it is old or doesn't have
-    /// `name` (at most every 200 ms, as an adapter Windows doesn't list
-    /// would otherwise make it look every time).
-    fn adapters(name: &str) -> HashMap<String, bool> {
+    /// The adapter's entry in the list, which is looked at again when it is
+    /// old or doesn't have `name` (at most every 200 ms, as an adapter
+    /// Windows doesn't list would otherwise make it look every time).
+    fn lookup(name: &str) -> Option<bool> {
         let mut cache = CACHE.lock().unwrap();
         let stale = match cache.as_ref() {
             None => true,
@@ -112,12 +114,12 @@ mod windows_tunnels {
         if stale {
             *cache = Some((Instant::now(), scan()));
         }
-        cache.as_ref().map(|(_, names)| names.clone()).unwrap_or_default()
+        cache.as_ref().and_then(|(_, names)| names.get(name).copied())
     }
 
     #[cfg(test)]
     pub fn knows(adapter_name: &str) -> bool {
-        adapters(adapter_name).contains_key(adapter_name)
+        lookup(adapter_name).is_some()
     }
 
     fn scan() -> HashMap<String, bool> {
