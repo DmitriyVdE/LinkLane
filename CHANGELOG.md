@@ -5,6 +5,16 @@ All notable changes to LinkLane are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The first link after LinkLane starts opens.** When a link started
+  LinkLane, the picker missed it and the browser you picked showed the
+  file system root (`file:///`) instead, or no picker showed at all. LinkLane
+  now handles the link it was started with, the picker asks for the link
+  when it loads, and LinkLane never hands an empty link to a browser.
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

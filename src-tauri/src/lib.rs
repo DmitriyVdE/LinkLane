@@ -6,7 +6,7 @@ mod tray;
 
 use commands::apps::{get_installed_apps, get_installed_app_count, rescan_apps};
 use commands::browser::{
-    copy_url_to_clipboard, factory_reset, is_default_browser, launch_browser,
+    copy_url_to_clipboard, factory_reset, get_current_url, is_default_browser, launch_browser,
     set_as_default_browser,
 };
 use commands::settings::{
@@ -15,6 +15,7 @@ use commands::settings::{
 };
 use state::AppState;
 use tauri::{Emitter, Listener, Manager};
+use tauri_plugin_deep_link::DeepLinkExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -33,6 +34,7 @@ pub fn run() {
             get_installed_app_count,
             rescan_apps,
             launch_browser,
+            get_current_url,
             copy_url_to_clipboard,
             is_default_browser,
             set_as_default_browser,
@@ -69,6 +71,14 @@ pub fn run() {
                     }
                 }
             });
+
+            // On a cold start macOS hands over the link before `setup` runs, so
+            // the listener above never hears about it. The plugin keeps it.
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                if let Some(url) = urls.first() {
+                    handle_incoming_url(app.handle(), url.as_str());
+                }
+            }
 
             // Initial scan: populate installed apps + icons in background
             let handle2 = app.handle().clone();

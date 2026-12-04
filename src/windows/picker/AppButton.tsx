@@ -13,6 +13,7 @@ interface Props {
 const AppButton = forwardRef<HTMLButtonElement, Props>(
   function AppButton({ app, url, focused }, ref) {
     const handleClick = async (e: React.MouseEvent) => {
+      if (!url) return;
       await invoke("launch_browser", {
         appName: app.name,
         url,

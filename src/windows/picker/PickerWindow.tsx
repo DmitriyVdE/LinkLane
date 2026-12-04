@@ -1,4 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { LogicalSize } from "@tauri-apps/api/window";
 import { useTauriEvent } from "../../hooks/useTauriEvent";
@@ -38,6 +39,19 @@ export default function PickerWindow() {
       setNoUrlMessage("");
       getCurrentWebviewWindow().hide();
     }, 2000);
+  }, []);
+
+  // On a cold start the link that launched LinkLane arrives before this
+  // window listens for `url-opened`, so ask for it once on load. A link that
+  // arrives by event in the meantime is newer, so it wins.
+  useEffect(() => {
+    invoke<string>("get_current_url")
+      .then((current) => {
+        if (current) {
+          setUrl((prev) => prev || current);
+        }
+      })
+      .catch((err) => console.error("Failed to get the current URL:", err));
   }, []);
 
   useTauriEvent<string>("url-opened", handleUrlOpened);

@@ -57,6 +57,7 @@ export function useKeyboardNav({
       // Enter → launch focused app
       if (key === "Enter" && apps[focusedIndex]) {
         e.preventDefault();
+        if (!url) return;
         await invoke("launch_browser", {
           appName: apps[focusedIndex].name,
           url,
@@ -75,6 +76,7 @@ export function useKeyboardNav({
         );
         if (matchedApp) {
           e.preventDefault();
+          if (!url) return;
           await invoke("launch_browser", {
             appName: matchedApp.name,
             url,
