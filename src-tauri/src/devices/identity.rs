@@ -35,29 +35,70 @@ pub fn device_id(cert_der: &[u8]) -> String {
     hex::encode(Sha256::digest(cert_der))
 }
 
-/// Loads this device's identity from `dir`, or makes one on first use.
+/// Loads this device's identity from `dir`, or makes one on first use. A key
+/// or certificate that is missing, unreadable or doesn't fit the other one is
+/// moved aside (`*.bad`) and a new identity is made: linked devices then have
+/// to link again, but the feature keeps working.
 pub fn load_or_create(dir: &Path) -> io::Result<Identity> {
     let cert_path = dir.join(CERT_FILE);
     let key_path = dir.join(KEY_FILE);
 
-    let (cert, key) = match (fs::read(&cert_path), fs::read(&key_path)) {
-        (Ok(cert), Ok(key)) => (cert, key),
-        _ => {
-            let made = rcgen::generate_simple_self_signed(vec!["linklane".to_string()])
-                .map_err(io::Error::other)?;
-            let cert = made.cert.der().to_vec();
-            let key = made.key_pair.serialize_der();
-            fs::create_dir_all(dir)?;
-            write_private(&key_path, &key)?;
-            fs::write(&cert_path, &cert)?;
-            (cert, key)
+    if let (Ok(cert), Ok(key)) = (fs::read(&cert_path), fs::read(&key_path)) {
+        let identity = Identity::from_der(cert, key);
+        if super::wire::server_config(&identity).is_ok() {
+            return Ok(identity);
         }
-    };
+        log::warn!("devices: this device's key or certificate is damaged, making a new one");
+    }
+    for path in [&cert_path, &key_path] {
+        if path.exists() {
+            move_aside(path);
+        }
+    }
 
-    Ok(Identity {
-        id: device_id(&cert),
-        cert: CertificateDer::from(cert),
-        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+    let made = rcgen::generate_simple_self_signed(vec!["linklane".to_string()]).map_err(io::Error::other)?;
+    let cert = made.cert.der().to_vec();
+    let key = made.key_pair.serialize_der();
+    fs::create_dir_all(dir)?;
+    write_private(&key_path, &key)?;
+    write_atomic(&cert_path, &cert)?;
+    Ok(Identity::from_der(cert, key))
+}
+
+impl Identity {
+    fn from_der(cert: Vec<u8>, key: Vec<u8>) -> Identity {
+        Identity {
+            id: device_id(&cert),
+            cert: CertificateDer::from(cert),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+        }
+    }
+}
+
+/// Renames `path` to `path.bad` (replacing an older one), so a damaged file
+/// is kept for a look but no longer used.
+fn move_aside(path: &Path) {
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(".bad");
+    if let Err(e) = fs::rename(path, &bad) {
+        log::warn!("devices: couldn't move {} aside: {e}", path.display());
+    }
+}
+
+/// Writes `data` to a temporary file next to `path` and renames it over
+/// `path`, so a crash or full disk never leaves half a file.
+fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path).inspect_err(|_| {
+        fs::remove_file(&tmp).ok();
     })
 }
 
@@ -76,7 +117,7 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, data)
+        write_atomic(path, data)
     }
 }
 
@@ -100,18 +141,32 @@ pub struct Store {
 }
 
 impl Store {
+    /// Reads `devices.json`. A file that can't be parsed is moved aside
+    /// (`devices.json.bad`) rather than silently replaced by the next save.
     pub fn load(dir: &Path) -> Store {
-        fs::read_to_string(dir.join(STORE_FILE))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let path = dir.join(STORE_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Store::default(),
+            Err(e) => {
+                log::warn!("devices: can't read {}: {e}", path.display());
+                return Store::default();
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(store) => store,
+            Err(e) => {
+                log::warn!("devices: {} is damaged ({e}), starting with no linked devices", path.display());
+                move_aside(&path);
+                Store::default()
+            }
+        }
     }
 
-    pub fn save(&self, dir: &Path) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            fs::create_dir_all(dir).ok();
-            fs::write(dir.join(STORE_FILE), json).ok();
-        }
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        fs::create_dir_all(dir)?;
+        write_atomic(&dir.join(STORE_FILE), json.as_bytes())
     }
 
     pub fn is_linked(&self, id: &str) -> bool {
@@ -151,6 +206,52 @@ mod tests {
         let second = load_or_create(&dir).unwrap();
         assert_eq!(first.id, second.id);
         assert_eq!(first.id.len(), 64);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn makes_a_new_identity_when_the_key_is_damaged() {
+        let dir = temp_dir("damaged-key");
+        let first = load_or_create(&dir).unwrap();
+        fs::write(dir.join(KEY_FILE), b"not a key").unwrap();
+        let second = load_or_create(&dir).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(dir.join("device-key.der.bad").exists());
+        // The new one is kept.
+        assert_eq!(load_or_create(&dir).unwrap().id, second.id);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn makes_a_new_identity_when_key_and_certificate_dont_match() {
+        let (a, b) = (temp_dir("mismatch-a"), temp_dir("mismatch-b"));
+        let first = load_or_create(&a).unwrap();
+        load_or_create(&b).unwrap();
+        fs::copy(b.join(KEY_FILE), a.join(KEY_FILE)).unwrap();
+        assert_ne!(load_or_create(&a).unwrap().id, first.id);
+        fs::remove_dir_all(&a).ok();
+        fs::remove_dir_all(&b).ok();
+    }
+
+    #[test]
+    fn saves_and_loads_the_store() {
+        let dir = temp_dir("store");
+        let mut store = Store::default();
+        store.link("a", "Mac");
+        store.save(&dir).unwrap();
+        assert_eq!(Store::load(&dir).linked, store.linked);
+        assert!(!dir.join("devices.json.tmp").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keeps_a_damaged_store_aside() {
+        let dir = temp_dir("damaged-store");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(STORE_FILE), "{ not json").unwrap();
+        assert!(Store::load(&dir).linked.is_empty());
+        assert_eq!(fs::read_to_string(dir.join("devices.json.bad")).unwrap(), "{ not json");
+        assert!(!dir.join(STORE_FILE).exists());
         fs::remove_dir_all(&dir).ok();
     }
 

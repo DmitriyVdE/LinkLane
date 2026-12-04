@@ -43,7 +43,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
 
   const saveName = () => {
     if (name.trim() !== devices.name) {
-      invoke("set_device_name", { name }).catch(() => {});
+      invoke("set_device_name", { name }).catch((err) => setError(String(err)));
     }
   };
 
@@ -97,7 +97,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
 
   const unlink = async (device: DeviceView) => {
     if (confirm(`Unlink ${device.name}? Links can't be sent between the two anymore.`)) {
-      await invoke("unlink_device", { id: device.id }).catch(() => {});
+      await invoke("unlink_device", { id: device.id }).catch((err) => setError(String(err)));
     }
   };
 

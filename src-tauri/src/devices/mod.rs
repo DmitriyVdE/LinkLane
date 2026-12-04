@@ -149,7 +149,7 @@ impl Service {
                 return Ok(());
             }
             store.port = port;
-            store.save(&self.dir);
+            self.save(&store)?;
         }
         self.listen();
         Ok(())
@@ -217,17 +217,27 @@ impl Service {
             .unwrap_or_else(crate::platform::computer_name)
     }
 
-    pub fn set_name(&self, name: &str) {
+    pub fn set_name(&self, name: &str) -> Result<(), String> {
         let name = name.trim();
         {
             let mut store = self.store.lock().unwrap();
             store.name = (!name.is_empty()).then(|| name.to_string());
-            store.save(&self.dir);
+            self.save(&store)?;
         }
         if let Some(d) = self.discovery.lock().unwrap().as_mut() {
             d.announce(&self.me.id, &self.name()).ok();
         }
         self.hooks.changed();
+        Ok(())
+    }
+
+    /// Writes `devices.json`. A failure is logged and comes back as a message
+    /// for the user.
+    fn save(&self, store: &Store) -> Result<(), String> {
+        store.save(&self.dir).map_err(|e| {
+            log::warn!("devices: can't save {}: {e}", self.dir.display());
+            format!("Couldn't save the linked devices ({e}).")
+        })
     }
 
     pub fn view(&self) -> DevicesView {
@@ -273,7 +283,7 @@ impl Service {
             let mut store = self.store.lock().unwrap();
             if store.linked.iter().any(|d| d.id == peer.id && d.name != peer.name) {
                 store.link(&peer.id, &peer.name);
-                store.save(&self.dir);
+                self.save(&store).ok();
             }
         }
         let changed = self.peers.lock().unwrap().insert(key, peer.clone()) != Some(peer);
@@ -390,10 +400,10 @@ impl Service {
 
         let mut store = self.store.lock().unwrap();
         store.link(&out.peer_id, &out.peer_name);
-        store.save(&self.dir);
+        let saved = self.save(&store);
         drop(store);
         self.hooks.changed();
-        Ok(())
+        saved
     }
 
     pub async fn cancel_link(&self) {
@@ -401,18 +411,19 @@ impl Service {
     }
 
     /// Forgets the device `id` and tells it, if it's online.
-    pub async fn unlink(&self, id: &str) {
-        {
+    pub async fn unlink(&self, id: &str) -> Result<(), String> {
+        let saved = {
             let mut store = self.store.lock().unwrap();
             store.unlink(id);
-            store.save(&self.dir);
-        }
+            self.save(&store)
+        };
         self.hooks.changed();
         if let Ok(mut tls) = self.connect(id).await {
             if send(&mut tls, &Msg::Unlink).await.is_ok() {
                 answer(&mut tls).await.ok();
             }
         }
+        saved
     }
 
     // ---- Incoming ----
@@ -468,7 +479,7 @@ impl Service {
                 if linked {
                     let mut store = self.store.lock().unwrap();
                     store.unlink(&peer_id);
-                    store.save(&self.dir);
+                    self.save(&store).ok();
                     drop(store);
                     self.hooks.changed();
                 }
@@ -499,7 +510,7 @@ impl Service {
 
         let mut store = self.store.lock().unwrap();
         store.link(peer_id, peer_name);
-        store.save(&self.dir);
+        self.save(&store).ok();
         drop(store);
         self.hooks.changed();
         Ok(())

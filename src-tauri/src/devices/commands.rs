@@ -41,8 +41,8 @@ pub fn get_devices(service: State<'_, Arc<Service>>) -> DevicesView {
 }
 
 #[tauri::command]
-pub fn set_device_name(service: State<'_, Arc<Service>>, name: String) {
-    service.set_name(&name);
+pub fn set_device_name(service: State<'_, Arc<Service>>, name: String) -> Result<(), String> {
+    service.set_name(&name)
 }
 
 #[tauri::command]
@@ -72,8 +72,7 @@ pub async fn cancel_device_link(service: State<'_, Arc<Service>>) -> Result<(), 
 #[tauri::command]
 pub async fn unlink_device(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
     let service = service.inner().clone();
-    service.unlink(&id).await;
-    Ok(())
+    service.unlink(&id).await
 }
 
 #[tauri::command]

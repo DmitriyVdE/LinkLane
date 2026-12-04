@@ -36,7 +36,7 @@ async fn device(name: &str) -> Device {
     let dir = std::env::temp_dir().join(format!("linklane-dev-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
     let hooks = Arc::new(TestHooks::default());
     let service = Service::build(dir.clone(), hooks.clone(), true).unwrap();
-    service.set_name(name);
+    service.set_name(name).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(service.clone().serve(listener));
@@ -131,7 +131,7 @@ async fn unlinking_tells_the_other_device() {
     let (a, b) = (device("Mac").await, device("PC").await);
     introduce(&a, &b);
     link(&a, &b).await;
-    a.service.unlink(b.service.my_id()).await;
+    a.service.unlink(b.service.my_id()).await.unwrap();
     assert!(a.service.view().linked.is_empty());
     assert!(b.service.view().linked.is_empty());
 }
