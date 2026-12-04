@@ -153,3 +153,22 @@ async fn refuses_another_device_at_the_address() {
     assert!(err.contains("Another device"), "{err}");
     assert!(c.hooks.code.lock().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn listens_on_the_chosen_port_or_a_free_one() {
+    let d = device("Mac").await;
+    let listening = || *d.service.listening_port.lock().unwrap();
+
+    let free = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap().local_addr().unwrap().port();
+    d.service.set_port(Some(free)).unwrap();
+    assert!(eventually(|| listening() == Some(free)).await);
+    assert_eq!(d.service.view().port, free);
+
+    let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    d.service.set_port(Some(taken_port)).unwrap();
+    assert!(eventually(|| listening().is_some_and(|p| p != taken_port && p != free)).await);
+    assert_eq!(d.service.view().port, taken_port);
+
+    assert!(d.service.set_port(Some(80)).is_err());
+}

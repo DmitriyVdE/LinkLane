@@ -94,6 +94,9 @@ pub struct Store {
     pub name: Option<String>,
     #[serde(default)]
     pub linked: Vec<LinkedDevice>,
+    /// Port to listen on. `None`: the default.
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 impl Store {

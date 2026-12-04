@@ -68,6 +68,12 @@ impl Discovery {
         Ok(discovery)
     }
 
+    /// Announces this device on another port.
+    pub fn set_port(&mut self, port: u16, id: &str, name: &str) -> Result<(), mdns_sd::Error> {
+        self.port = port;
+        self.announce(id, name)
+    }
+
     /// (Re)announces this device, e.g. after a rename.
     pub fn announce(&mut self, id: &str, name: &str) -> Result<(), mdns_sd::Error> {
         if let Some(old) = self.fullname.take() {

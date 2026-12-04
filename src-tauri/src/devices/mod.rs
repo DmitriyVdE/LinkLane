@@ -26,8 +26,9 @@ use discovery::Discovery;
 use identity::{Identity, Store};
 use wire::{recv, send, Msg};
 
-/// Preferred listening port; the next free one is used when it's taken.
-const PORT: u16 = 47821;
+/// Default listening port. The user can pick another one; when the chosen
+/// port is taken, a free one is used (others find it through mDNS anyway).
+pub const DEFAULT_PORT: u16 = 47821;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shown code waits for the other device.
@@ -65,6 +66,10 @@ pub struct DeviceView {
 pub struct DevicesView {
     pub id: String,
     pub name: String,
+    /// The port chosen in Preferences (or the default).
+    pub port: u16,
+    /// The port actually listened on; differs when the chosen one was taken.
+    pub listening_port: Option<u16>,
     pub linked: Vec<DeviceView>,
     pub nearby: Vec<DeviceView>,
 }
@@ -90,8 +95,10 @@ pub struct Service {
     showing_code: Mutex<bool>,
     outgoing: tokio::sync::Mutex<Option<Outgoing>>,
     discovery: Mutex<Option<Discovery>>,
-    /// Tests run on 127.0.0.1, which normal use refuses.
-    allow_loopback: bool,
+    listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    listening_port: Mutex<Option<u16>>,
+    /// Tests: accept 127.0.0.1 (normal use refuses it) and stay off mDNS.
+    testing: bool,
 }
 
 impl Service {
@@ -99,7 +106,7 @@ impl Service {
         Self::build(dir, hooks, false)
     }
 
-    fn build(dir: PathBuf, hooks: Arc<dyn Hooks>, allow_loopback: bool) -> io::Result<Arc<Service>> {
+    fn build(dir: PathBuf, hooks: Arc<dyn Hooks>, testing: bool) -> io::Result<Arc<Service>> {
         let me = identity::load_or_create(&dir)?;
         let connector = TlsConnector::from(wire::client_config(&me).map_err(io::Error::other)?);
         let acceptor = TlsAcceptor::from(wire::server_config(&me).map_err(io::Error::other)?);
@@ -114,32 +121,85 @@ impl Service {
             showing_code: Mutex::new(false),
             outgoing: tokio::sync::Mutex::new(None),
             discovery: Mutex::new(None),
-            allow_loopback,
+            listener: Mutex::new(None),
+            listening_port: Mutex::new(None),
+            testing,
         }))
     }
 
     /// Starts listening and announcing. Runs on Tauri's async runtime.
     pub fn start(self: &Arc<Self>) {
-        let service = self.clone();
-        tauri::async_runtime::spawn(async move {
-            let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
-                Ok(l) => l,
-                Err(_) => match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        log::warn!("devices: can't listen: {e}");
-                        return;
-                    }
-                },
-            };
-            let port = listener.local_addr().map(|a| a.port()).unwrap_or(PORT);
-            log::info!("devices: listening on port {port}");
-            match Discovery::start(&service, port) {
-                Ok(d) => *service.discovery.lock().unwrap() = Some(d),
-                Err(e) => log::warn!("devices: mDNS unavailable: {e}"),
+        self.listen();
+    }
+
+    /// The port chosen in Preferences, or the default.
+    pub fn port(&self) -> u16 {
+        self.store.lock().unwrap().port.unwrap_or(DEFAULT_PORT)
+    }
+
+    /// Uses `port` from now on (`None`: the default), and listens on it.
+    pub fn set_port(self: &Arc<Self>, port: Option<u16>) -> Result<(), String> {
+        if port.is_some_and(|p| p < 1024) {
+            return Err("Pick a port from 1024 to 65535.".into());
+        }
+        let port = port.filter(|p| *p != DEFAULT_PORT);
+        {
+            let mut store = self.store.lock().unwrap();
+            if store.port == port {
+                return Ok(());
             }
+            store.port = port;
+            store.save(&self.dir);
+        }
+        self.listen();
+        Ok(())
+    }
+
+    /// (Re)starts the listener on the chosen port and announces it.
+    fn listen(self: &Arc<Self>) {
+        if let Some(old) = self.listener.lock().unwrap().take() {
+            old.abort();
+        }
+        let service = self.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let wanted = service.port();
+            let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, wanted)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    log::warn!("devices: port {wanted} unavailable ({e}), using a free one");
+                    match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            log::warn!("devices: can't listen: {e}");
+                            *service.listening_port.lock().unwrap() = None;
+                            service.hooks.changed();
+                            return;
+                        }
+                    }
+                }
+            };
+            let port = listener.local_addr().map(|a| a.port()).unwrap_or(wanted);
+            log::info!("devices: listening on port {port}");
+            *service.listening_port.lock().unwrap() = Some(port);
+            {
+                let mut discovery = service.discovery.lock().unwrap();
+                match discovery.as_mut() {
+                    Some(d) => {
+                        if let Err(e) = d.set_port(port, &service.me.id, &service.name()) {
+                            log::warn!("devices: mDNS announce failed: {e}");
+                        }
+                    }
+                    None if service.testing => {}
+                    None => match Discovery::start(&service, port) {
+                        Ok(d) => *discovery = Some(d),
+                        Err(e) => log::warn!("devices: mDNS unavailable: {e}"),
+                    },
+                }
+            }
+            service.hooks.changed();
             service.serve(listener).await;
         });
+        *self.listener.lock().unwrap() = Some(task);
     }
 
     pub fn my_id(&self) -> &str {
@@ -200,6 +260,8 @@ impl Service {
         DevicesView {
             id: self.me.id.clone(),
             name: self.name(),
+            port: store.port.unwrap_or(DEFAULT_PORT),
+            listening_port: *self.listening_port.lock().unwrap(),
             linked,
             nearby,
         }
@@ -370,7 +432,7 @@ impl Service {
     }
 
     fn accepts(&self, local: SocketAddr) -> bool {
-        (self.allow_loopback && local.ip().is_loopback()) || net::accepts_local(local.ip(), &net::lan_addrs())
+        (self.testing && local.ip().is_loopback()) || net::accepts_local(local.ip(), &net::lan_addrs())
     }
 
     async fn handle(&self, tcp: TcpStream) -> io::Result<()> {

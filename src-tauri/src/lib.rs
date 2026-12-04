@@ -81,6 +81,7 @@ pub fn run() {
             resize_picker,
             devices::commands::get_devices,
             devices::commands::set_device_name,
+            devices::commands::set_device_port,
             devices::commands::start_device_link,
             devices::commands::finish_device_link,
             devices::commands::cancel_device_link,

@@ -30,6 +30,10 @@ export interface DevicesView {
   /** This device. */
   id: string;
   name: string;
+  /** Port chosen in Preferences (or the default). */
+  port: number;
+  /** Port actually listened on; differs when the chosen one was taken. */
+  listening_port: number | null;
   linked: DeviceView[];
   /** Found on the network, not linked yet. */
   nearby: DeviceView[];

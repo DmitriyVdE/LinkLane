@@ -18,6 +18,8 @@ const secondary = `${button} bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark
 export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | null }) {
   const { devices } = useDevices();
   const [name, setName] = useState("");
+  const [port, setPort] = useState("");
+  const [portError, setPortError] = useState("");
   const [linking, setLinking] = useState<DeviceView | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -26,6 +28,10 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   useEffect(() => {
     if (devices) setName(devices.name);
   }, [devices?.name]);
+
+  useEffect(() => {
+    if (devices) setPort(String(devices.port));
+  }, [devices?.port]);
 
   if (!devices) {
     return (
@@ -38,6 +44,21 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   const saveName = () => {
     if (name.trim() !== devices.name) {
       invoke("set_device_name", { name }).catch(() => {});
+    }
+  };
+
+  const savePort = async () => {
+    setPortError("");
+    const value = port.trim() === "" ? null : Number(port);
+    if (value !== null && (!Number.isInteger(value) || value < 1024 || value > 65535)) {
+      setPortError("Pick a port from 1024 to 65535.");
+      return;
+    }
+    if (value === devices.port) return;
+    try {
+      await invoke("set_device_port", { port: value });
+    } catch (err) {
+      setPortError(String(err));
     }
   };
 
@@ -107,6 +128,35 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
           onBlur={saveName}
           onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
           className="ml-6 w-56 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm dark:border-gray-600 dark:bg-gray-800"
+        />
+      </div>
+
+      {/* Port */}
+      <div className="flex items-start justify-between py-4">
+        <div>
+          <p className="text-sm font-medium">Port</p>
+          <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+            Where this computer listens for linked devices. Others find it on its own, so it only matters for a
+            firewall rule. Empty: 47821.
+          </p>
+          {devices.listening_port !== null && devices.listening_port !== devices.port && (
+            <p className="mt-1 text-xs text-amber-600 dark:text-amber-400">
+              Port {devices.port} is in use by another app, so LinkLane uses {devices.listening_port}.
+            </p>
+          )}
+          {devices.listening_port === null && (
+            <p className="mt-1 text-xs text-red-600 dark:text-red-400">LinkLane can't listen on the network.</p>
+          )}
+          {portError && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{portError}</p>}
+        </div>
+        <input
+          value={port}
+          onChange={(e) => setPort(e.target.value.replace(/\D/g, "").slice(0, 5))}
+          onBlur={savePort}
+          onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+          inputMode="numeric"
+          placeholder="47821"
+          className="ml-6 w-24 shrink-0 rounded-md border border-gray-300 bg-white px-2 py-1 font-mono text-sm dark:border-gray-600 dark:bg-gray-800"
         />
       </div>
 

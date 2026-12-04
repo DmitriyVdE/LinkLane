@@ -46,6 +46,11 @@ pub fn set_device_name(service: State<'_, Arc<Service>>, name: String) {
 }
 
 #[tauri::command]
+pub fn set_device_port(service: State<'_, Arc<Service>>, port: Option<u16>) -> Result<(), String> {
+    service.set_port(port)
+}
+
+#[tauri::command]
 pub async fn start_device_link(service: State<'_, Arc<Service>>, id: String) -> Result<(), String> {
     let service = service.inner().clone();
     service.start_link(&id).await
