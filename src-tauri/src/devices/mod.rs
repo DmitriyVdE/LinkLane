@@ -799,11 +799,13 @@ impl Service {
         if changed {
             self.hooks.changed();
         }
-        // An unlinked device that was offline is back: tell it now.
+        // An unlinked device that was offline is back. A new or changed
+        // record (it came back) tells it at once; mDNS repeating the same
+        // record waits for `UNLINK_RETRY` after the last try.
         if self.store.lock().unwrap().is_unlinking(&id, identity::now_secs()) {
             let this = self.clone();
             tauri::async_runtime::spawn(async move {
-                this.tell_unlinked(&id, true).await;
+                this.tell_unlinked(&id, changed).await;
             });
         }
     }

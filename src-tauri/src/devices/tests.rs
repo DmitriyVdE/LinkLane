@@ -181,6 +181,22 @@ async fn an_unlink_reaches_an_offline_device_when_it_shows_up() {
     assert!(identity::Store::load(&a.dir).unwrap().unlinking.is_empty());
 }
 
+/// mDNS repeating the record of an unlinked device that doesn't answer
+/// doesn't make it try again each time.
+#[tokio::test]
+async fn repeated_sightings_dont_retell_at_once() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    b.service.shutdown();
+    a.service.unlink(b.service.my_id()).await.unwrap();
+    let last_try = || a.service.unlink_tries.lock().unwrap().get(b.service.my_id()).map(|t| (t.busy, t.at));
+    let tried = last_try().unwrap();
+    introduce(&a, &b); // the same record again
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(last_try(), Some(tried));
+}
+
 /// A device linked again while an unlink was on its way isn't sent the
 /// unlink: the new link wins.
 #[tokio::test]
