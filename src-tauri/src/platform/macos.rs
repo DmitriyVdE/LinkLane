@@ -37,7 +37,9 @@ pub fn machine_id() -> Option<String> {
 }
 
 /// The computer's name as set in System Settings → General → Sharing.
-/// Asked once: it is shown often, and `scutil` is a process start.
+/// Asked once: it is shown often, and `scutil` is a process start. So a
+/// rename in System Settings shows (and is announced) only after LinkLane
+/// restarts; a name set in the Devices tab applies at once.
 pub fn computer_name() -> String {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
