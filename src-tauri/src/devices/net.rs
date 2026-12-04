@@ -68,16 +68,17 @@ fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
 }
 
 /// The order to try a device's addresses in, each with the local adapter on
-/// its subnet (if any). Addresses on a shared subnet come first.
-pub fn dial_plan(peer: &[Ipv4Addr], lan: &[LanAddr]) -> Vec<(Ipv4Addr, Option<LanAddr>)> {
-    let mut plan: Vec<(Ipv4Addr, Option<LanAddr>)> = peer
+/// its subnet (if any). Addresses on a shared subnet come first; otherwise
+/// the order is kept.
+pub fn dial_plan(peer: &[SocketAddrV4], lan: &[LanAddr]) -> Vec<(SocketAddrV4, Option<LanAddr>)> {
+    let mut plan: Vec<(SocketAddrV4, Option<LanAddr>)> = peer
         .iter()
-        .map(|ip| {
+        .map(|addr| {
             let via = lan
                 .iter()
-                .find(|l| same_subnet(*ip, l.ip, l.netmask))
+                .find(|l| same_subnet(*addr.ip(), l.ip, l.netmask))
                 .cloned();
-            (*ip, via)
+            (*addr, via)
         })
         .collect();
     plan.sort_by_key(|(_, via)| via.is_none());
@@ -147,13 +148,14 @@ mod tests {
     fn tries_addresses_on_a_shared_subnet_first() {
         let wifi = lan("en0", [192, 168, 1, 20], [255, 255, 255, 0]);
         let eth = lan("en7", [10, 0, 0, 5], [255, 255, 0, 0]);
+        let at = |ip: [u8; 4]| SocketAddrV4::new(ip.into(), 47821);
         let plan = dial_plan(
-            &[[172, 16, 0, 9].into(), [10, 0, 3, 4].into(), [192, 168, 1, 30].into()],
+            &[at([172, 16, 0, 9]), at([10, 0, 3, 4]), at([192, 168, 1, 30])],
             &[wifi.clone(), eth.clone()],
         );
-        assert_eq!(plan[0], ([10, 0, 3, 4].into(), Some(eth)));
-        assert_eq!(plan[1], ([192, 168, 1, 30].into(), Some(wifi)));
-        assert_eq!(plan[2], ([172, 16, 0, 9].into(), None));
+        assert_eq!(plan[0], (at([10, 0, 3, 4]), Some(eth)));
+        assert_eq!(plan[1], (at([192, 168, 1, 30]), Some(wifi)));
+        assert_eq!(plan[2], (at([172, 16, 0, 9]), None));
     }
 
     #[test]

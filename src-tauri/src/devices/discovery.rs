@@ -51,7 +51,7 @@ impl Discovery {
                         let mut addrs: Vec<_> = found.get_addresses_v4().into_iter().collect();
                         addrs.sort();
                         service.set_peer(
-                            found.fullname.clone(),
+                            format!("{}|{}", found.fullname, found.host),
                             Peer {
                                 id: id.to_string(),
                                 name,

@@ -19,8 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::identity::{device_id, Identity};
 
-/// Protocol version, sent in `hello`.
-pub const VERSION: u32 = 1;
+/// Protocol version, sent in `hello`. 2: both sides say hello.
+pub const VERSION: u32 = 2;
 
 /// Largest message sent or accepted, so a bad peer can't make us allocate
 /// much.
@@ -29,7 +29,7 @@ pub const MAX_LEN: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Msg {
-    /// First message from the side that connects.
+    /// First message from each side.
     Hello { v: u32, name: String },
     /// Open this link in your picker.
     OpenLink { url: String },

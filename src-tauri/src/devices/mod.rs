@@ -33,6 +33,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shown code waits for the other device.
 const CODE_TIMEOUT: Duration = Duration::from_secs(120);
+/// At most this many addresses are tried per connection, within this time,
+/// so made-up mDNS records can't hold up a send for long.
+const MAX_DIAL_ADDRS: usize = 4;
+const DIAL_BUDGET: Duration = Duration::from_secs(8);
+const OTHER_VERSION: &str = "Update LinkLane on both devices to the same version.";
 /// Longest device name, in bytes. mDNS carries it in a TXT entry of at most
 /// 255 bytes (with `name=`), so this leaves plenty of room.
 const MAX_NAME_BYTES: usize = 100;
@@ -90,8 +95,10 @@ pub struct Service {
     me: Identity,
     dir: PathBuf,
     store: Mutex<Store>,
-    /// Found devices by mDNS full name (a device on two adapters is one name).
+    /// Found devices by mDNS record (see `set_peer`).
     peers: Mutex<HashMap<String, Peer>>,
+    /// The address each device was last reached on.
+    last_good: Mutex<HashMap<String, SocketAddrV4>>,
     hooks: Arc<dyn Hooks>,
     connector: TlsConnector,
     acceptor: TlsAcceptor,
@@ -118,6 +125,7 @@ impl Service {
             me,
             dir,
             peers: Mutex::new(HashMap::new()),
+            last_good: Mutex::new(HashMap::new()),
             hooks,
             connector,
             acceptor,
@@ -280,42 +288,72 @@ impl Service {
         }
     }
 
+    /// A device found by mDNS. `key` is one record (service and host name):
+    /// a device announced by two hosts keeps both records, so one that claims
+    /// another device's id can't push the real one out. mDNS isn't
+    /// authenticated, so names from it are only shown for devices that
+    /// aren't linked; a linked device's name comes from its hello.
     pub(crate) fn set_peer(&self, key: String, peer: Peer) {
-        {
-            // Keep a linked device's name current.
-            let mut store = self.store.lock().unwrap();
-            if store.linked.iter().any(|d| d.id == peer.id && d.name != peer.name) {
-                store.link(&peer.id, &peer.name);
-                self.save(&store).ok();
-            }
-        }
         let changed = self.peers.lock().unwrap().insert(key, peer.clone()) != Some(peer);
         if changed {
             self.hooks.changed();
         }
     }
 
-    pub(crate) fn remove_peer(&self, key: &str) {
-        if self.peers.lock().unwrap().remove(key).is_some() {
+    /// The device announced as `fullname` left (all its records).
+    pub(crate) fn remove_peer(&self, fullname: &str) {
+        let prefix = format!("{fullname}|");
+        let removed = {
+            let mut peers = self.peers.lock().unwrap();
+            let before = peers.len();
+            peers.retain(|key, _| key != fullname && !key.starts_with(&prefix));
+            peers.len() != before
+        };
+        if removed {
             self.hooks.changed();
         }
     }
 
-    fn peer(&self, id: &str) -> Option<Peer> {
-        self.peers.lock().unwrap().values().find(|p| p.id == id).cloned()
+    /// The addresses to try for the device `id`, best first: the one that
+    /// worked last (if still announced), then those on a subnet this
+    /// computer is on. Capped, so records with made-up addresses can't stall
+    /// a send for long.
+    fn dial_plan(&self, id: &str) -> Vec<(SocketAddrV4, Option<net::LanAddr>)> {
+        let mut addrs: Vec<SocketAddrV4> = Vec::new();
+        for peer in self.peers.lock().unwrap().values().filter(|p| p.id == id) {
+            addrs.extend(peer.addrs.iter().map(|ip| SocketAddrV4::new(*ip, peer.port)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        addrs.retain(|a| seen.insert(*a));
+        if let Some(last) = self.last_good.lock().unwrap().get(id) {
+            if let Some(i) = addrs.iter().position(|a| a == last) {
+                let last = addrs.remove(i);
+                addrs.insert(0, last);
+            }
+        }
+        let mut plan = net::dial_plan(&addrs, &net::lan_addrs());
+        plan.truncate(MAX_DIAL_ADDRS);
+        plan
     }
 
     // ---- Outgoing ----
 
-    /// Connects to the device `id` over the best adapter and says hello.
-    async fn connect(&self, id: &str) -> Result<Tls, String> {
-        let peer = self.peer(id).ok_or("That device isn't online.")?;
-        let plan = net::dial_plan(&peer.addrs, &net::lan_addrs());
-        let mut last_error = String::from("No address to reach it on.");
+    /// Connects to the device `id` over the best adapter and exchanges
+    /// hellos. Returns the connection and the name the device gave itself.
+    async fn connect(&self, id: &str) -> Result<(Tls, String), String> {
+        let plan = self.dial_plan(id);
+        if plan.is_empty() {
+            return Err("That device isn't online.".into());
+        }
+        let deadline = tokio::time::Instant::now() + DIAL_BUDGET;
+        let mut last_error = String::from("It didn't answer in time.");
 
-        for (ip, via) in plan {
-            let addr = SocketAddrV4::new(ip, peer.port);
-            let tcp = match net::connect(addr, via.as_ref(), CONNECT_TIMEOUT).await {
+        for (addr, via) in plan {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let tcp = match net::connect(addr, via.as_ref(), CONNECT_TIMEOUT.min(left)).await {
                 Ok(tcp) => tcp,
                 Err(e) => {
                     log::debug!("devices: {addr} via {:?}: {e}", via.map(|v| v.name));
@@ -323,7 +361,7 @@ impl Service {
                     continue;
                 }
             };
-            let tls = match timeout(STEP_TIMEOUT, self.connector.connect(wire::server_name(), tcp)).await {
+            let tls = match timeout(STEP_TIMEOUT.min(left), self.connector.connect(wire::server_name(), tcp)).await {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(e)) => {
                     last_error = format!("Secure connection failed ({e}).");
@@ -338,13 +376,39 @@ impl Service {
                 last_error = "Another device answered at its address.".into();
                 continue;
             }
+            // From here on it is the right device: its errors count.
             let mut tls = Tls::from(tls);
             send(&mut tls, &Msg::Hello { v: wire::VERSION, name: self.name() })
                 .await
                 .map_err(|e| e.to_string())?;
-            return Ok(tls);
+            let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
+                Ok(Ok(Msg::Hello { v, name })) if v == wire::VERSION => clean_name(&name),
+                Ok(Ok(Msg::Hello { .. })) => return Err(OTHER_VERSION.into()),
+                Ok(Ok(Msg::Error { message })) => return Err(message),
+                Ok(Ok(_)) => return Err("Unexpected answer.".into()),
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => return Err("No answer.".into()),
+            };
+            self.last_good.lock().unwrap().insert(id.to_string(), addr);
+            self.update_linked_name(id, &name);
+            return Ok((tls, name));
         }
         Err(last_error)
+    }
+
+    /// Keeps a linked device's name as it gave it in its (authenticated)
+    /// hello.
+    fn update_linked_name(&self, id: &str, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let mut store = self.store.lock().unwrap();
+        if store.linked.iter().any(|d| d.id == id && d.name != name) {
+            store.link(id, name);
+            self.save(&store).ok();
+            drop(store);
+            self.hooks.changed();
+        }
     }
 
     /// Sends `url` to the linked device `id`, whose picker then opens.
@@ -359,7 +423,7 @@ impl Service {
         if !self.store.lock().unwrap().is_linked(id) {
             return Err("That device isn't linked.".into());
         }
-        let mut tls = self.connect(id).await?;
+        let (mut tls, _) = self.connect(id).await?;
         send(&mut tls, &Msg::OpenLink { url: url.as_str().to_string() })
             .await
             .map_err(|e| e.to_string())?;
@@ -368,16 +432,15 @@ impl Service {
 
     /// Asks the device `id` to link. It shows a code, which goes to `finish_link`.
     pub async fn start_link(&self, id: &str) -> Result<(), String> {
-        let peer = self.peer(id).ok_or("That device isn't online.")?;
         let mut outgoing = self.outgoing.lock().await;
         *outgoing = None;
-        let mut tls = self.connect(id).await?;
+        let (mut tls, name) = self.connect(id).await?;
         send(&mut tls, &Msg::PairStart).await.map_err(|e| e.to_string())?;
         match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
             Ok(Ok(Msg::PairCodeShown)) => {
                 *outgoing = Some(Outgoing {
-                    peer_id: peer.id,
-                    peer_name: peer.name,
+                    peer_id: id.to_string(),
+                    peer_name: name,
                     stream: tls,
                 });
                 Ok(())
@@ -425,7 +488,7 @@ impl Service {
             self.save(&store)
         };
         self.hooks.changed();
-        if let Ok(mut tls) = self.connect(id).await {
+        if let Ok((mut tls, _)) = self.connect(id).await {
             if send(&mut tls, &Msg::Unlink).await.is_ok() {
                 answer(&mut tls).await.ok();
             }
@@ -462,14 +525,18 @@ impl Service {
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no certificate"))?;
         let mut tls = Tls::from(tls);
 
+        // Both sides say hello, so each learns the other's name over the
+        // authenticated connection.
+        send(&mut tls, &Msg::Hello { v: wire::VERSION, name: self.name() }).await?;
         let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
             Msg::Hello { v, name } if v == wire::VERSION => clean_name(&name),
-            Msg::Hello { .. } => {
-                return reply_error(&mut tls, "Update LinkLane on both devices to the same version.").await;
-            }
+            Msg::Hello { .. } => return reply_error(&mut tls, OTHER_VERSION).await,
             _ => return reply_error(&mut tls, "Unexpected message.").await,
         };
         let linked = self.store.lock().unwrap().is_linked(&peer_id);
+        if linked {
+            self.update_linked_name(&peer_id, &name);
+        }
 
         match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
             Msg::OpenLink { url } => {

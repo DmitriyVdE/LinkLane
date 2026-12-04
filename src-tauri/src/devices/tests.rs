@@ -212,3 +212,50 @@ async fn sends_and_opens_the_parsed_link() {
     a.service.send_link(b.service.my_id(), " HTTPS://Example.COM/a b").await.unwrap();
     assert_eq!(*b.hooks.opened.lock().unwrap(), ["https://example.com/a%20b"]);
 }
+
+#[tokio::test]
+async fn mdns_cant_rename_a_linked_device() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    // Anyone can announce a record with b's id.
+    a.service.set_peer(
+        "fake|other.local.".into(),
+        Peer {
+            id: b.service.my_id().to_string(),
+            name: "Fake".into(),
+            addrs: vec![Ipv4Addr::LOCALHOST],
+            port: closed_port(),
+        },
+    );
+    assert_eq!(a.service.view().linked[0].name, "PC");
+    let on_disk = identity::Store::load(&a.dir);
+    assert_eq!(on_disk.linked[0].name, "PC");
+
+    // The real record still works next to the fake one.
+    a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap();
+
+    // A rename reaches the other side through the hello.
+    b.service.set_name("Big PC").unwrap();
+    a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap();
+    assert_eq!(a.service.view().linked[0].name, "Big PC");
+}
+
+#[tokio::test]
+async fn tries_a_capped_number_of_addresses() {
+    let a = device("Mac").await;
+    let id = "f".repeat(64);
+    for i in 0..10 {
+        a.service.set_peer(
+            format!("fake{i}|x.local."),
+            Peer { id: id.clone(), name: "Fake".into(), addrs: vec![Ipv4Addr::LOCALHOST], port: closed_port() },
+        );
+    }
+    assert_eq!(a.service.dial_plan(&id).len(), MAX_DIAL_ADDRS);
+}
+
+/// A port nothing listens on, so connecting is refused at once.
+fn closed_port() -> u16 {
+    let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    l.local_addr().unwrap().port()
+}
