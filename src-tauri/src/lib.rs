@@ -49,7 +49,13 @@ pub fn run() {
     }));
 
     builder
-        .plugin(tauri_plugin_log::Builder::new().level(log::LevelFilter::Debug).build())
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .level(log::LevelFilter::Debug)
+                // mDNS logs every packet at debug level.
+                .level_for("mdns_sd", log::LevelFilter::Info)
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
