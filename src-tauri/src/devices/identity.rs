@@ -68,10 +68,14 @@ pub fn load_or_create_on(dir: &Path, machine: Option<&str>) -> io::Result<Identi
     let key_path = dir.join(KEY_FILE);
     let machine_path = dir.join(MACHINE_FILE);
     let machine = machine.map(|m| hex::encode(Sha256::digest(m.as_bytes())));
-    // Not text: damaged, so it doesn't match either.
-    let recorded = read_if_there(&machine_path)?.map(|b| String::from_utf8_lossy(&b).into_owned());
+    // Only a valid hash counts. A damaged one (empty after a crash, say)
+    // says nothing about where the files come from: it counts as not
+    // recorded and is written again.
+    let recorded = read_if_there(&machine_path)?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()));
     let moved = match (&machine, &recorded) {
-        (Some(now), Some(then)) => now != then.trim(),
+        (Some(now), Some(then)) => !now.eq_ignore_ascii_case(then),
         _ => false,
     };
 
@@ -378,6 +382,25 @@ mod tests {
         assert!(Store::load(&dir).unwrap().linked.is_empty());
         assert!(dir.join("devices.json.from-another-computer").exists());
         assert_eq!(load_or_create_on(&dir, Some("mac-2")).unwrap().id, second.id);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rewrites_a_damaged_computer_id() {
+        let dir = temp_dir("damaged-machine");
+        let first = load_or_create_on(&dir, Some("mac-1")).unwrap();
+        let mut store = Store::default();
+        store.link("a", "PC");
+        store.save(&dir).unwrap();
+        for damaged in [&b""[..], b"\xff\xfe", b"not a hash", &[b'a'; 63][..]] {
+            fs::write(dir.join(MACHINE_FILE), damaged).unwrap();
+            // Same identity and links, and the id is written again.
+            assert_eq!(load_or_create_on(&dir, Some("mac-1")).unwrap().id, first.id);
+            assert_eq!(Store::load(&dir).unwrap().linked.len(), 1);
+            assert_eq!(fs::read_to_string(dir.join(MACHINE_FILE)).unwrap().len(), 64);
+        }
+        // A valid hash of another computer still counts.
+        assert_ne!(load_or_create_on(&dir, Some("mac-2")).unwrap().id, first.id);
         fs::remove_dir_all(&dir).ok();
     }
 
