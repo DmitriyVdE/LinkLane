@@ -1419,6 +1419,21 @@ fn friendly(e: &io::Error) -> String {
     }
 }
 
+/// Why linked devices didn't start, in a sentence for the Devices tab.
+pub fn start_error(e: &io::Error) -> String {
+    let why = match e.get_ref().and_then(|inner| inner.downcast_ref::<identity::Unreadable>()) {
+        Some(file) if e.kind() == io::ErrorKind::PermissionDenied => {
+            format!("LinkLane isn't allowed to read {}.", file.path.display())
+        }
+        Some(file) => format!("{} can't be read right now; another program may be using it.", file.path.display()),
+        None if e.kind() == io::ErrorKind::PermissionDenied => {
+            "LinkLane isn't allowed to use its settings folder.".into()
+        }
+        None => "Its files couldn't be read or written.".into(),
+    };
+    format!("Linked devices didn't start. {why} Restart LinkLane to try again.")
+}
+
 /// "It didn't answer in time." with the device's name in it.
 fn name_the_device(error: String, name: &str) -> String {
     if error == NO_ANSWER {

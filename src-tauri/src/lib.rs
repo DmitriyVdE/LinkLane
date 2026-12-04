@@ -145,9 +145,7 @@ pub fn run() {
                 }
                 Err(e) => {
                     log::warn!("devices: not started: {e}");
-                    app.manage(devices::commands::StartError(format!(
-                        "Linked devices didn't start. {e}. Restart LinkLane to try again."
-                    )));
+                    app.manage(devices::commands::StartError(devices::start_error(&e)));
                 }
             }
 

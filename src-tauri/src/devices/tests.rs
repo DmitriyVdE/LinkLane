@@ -458,6 +458,25 @@ fn closed_port() -> u16 {
 }
 
 #[test]
+fn explains_why_it_didnt_start() {
+    let dir = std::env::temp_dir().join(format!("linklane-dev-start-{}", rand::random::<u32>()));
+    std::fs::create_dir_all(dir.join(identity::STORE_FILE)).unwrap();
+    // A folder where devices.json should be can't be read.
+    let e = Service::build(dir.clone(), Arc::new(TestHooks::default()), true).err().unwrap();
+    let text = start_error(&e);
+    assert!(text.starts_with("Linked devices didn't start. "), "{text}");
+    assert!(text.contains("devices.json"), "{text}");
+    assert!(!text.contains("..") && !text.contains("os error"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let other = io::Error::new(io::ErrorKind::PermissionDenied, "os error 5");
+    assert_eq!(
+        start_error(&other),
+        "Linked devices didn't start. LinkLane isn't allowed to use its settings folder. Restart LinkLane to try again."
+    );
+}
+
+#[test]
 fn names_the_device_that_didnt_answer() {
     assert_eq!(name_the_device(NO_ANSWER.into(), "PC"), "Couldn't reach PC: it didn't answer in time.");
     assert_eq!(name_the_device("The code didn't match.".into(), "PC"), "The code didn't match.");

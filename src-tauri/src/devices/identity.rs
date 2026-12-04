@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 const CERT_FILE: &str = "device-cert.der";
 const KEY_FILE: &str = "device-key.der";
-const STORE_FILE: &str = "devices.json";
+pub(super) const STORE_FILE: &str = "devices.json";
 /// A hash of the computer's id (`platform::machine_id`), to notice when the
 /// files were copied to another computer.
 const MACHINE_FILE: &str = "device-machine";
@@ -124,6 +124,21 @@ impl Identity {
     }
 }
 
+/// A file that is there but couldn't be read.
+#[derive(Debug)]
+pub struct Unreadable {
+    pub path: std::path::PathBuf,
+    pub error: io::Error,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "couldn't read {}: {}", self.path.display(), self.error)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
 /// Reads a file; `None` if it isn't there. A read that fails is tried a few
 /// more times (another program, such as a virus scanner, may hold the file
 /// for a moment) and then is an error that names the file.
@@ -139,7 +154,7 @@ fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
             }
             Err(e) => {
                 log::warn!("devices: can't read {}: {e}", path.display());
-                return Err(io::Error::new(e.kind(), format!("Couldn't read {}: {e}", path.display())));
+                return Err(io::Error::new(e.kind(), Unreadable { path: path.to_path_buf(), error: e }));
             }
         }
     }
