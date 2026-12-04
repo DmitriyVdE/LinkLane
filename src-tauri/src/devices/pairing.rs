@@ -46,8 +46,20 @@ fn mac_matches(key: &[u8], role: &str, a_id: &str, b_id: &str, mac_hex: &str) ->
     confirm_mac(key, role, a_id, b_id).verify_slice(&mac).is_ok()
 }
 
+/// The code typed on the other device didn't match.
+#[derive(Debug)]
+pub struct WrongCode;
+
+impl std::fmt::Display for WrongCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The code didn't match.")
+    }
+}
+
+impl std::error::Error for WrongCode {}
+
 fn wrong_code() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "The code didn't match.")
+    io::Error::other(WrongCode)
 }
 
 fn unexpected(msg: Msg) -> io::Error {
@@ -91,7 +103,7 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, code: &s
     match recv(stream).await? {
         Msg::PairConfirm { mac } if mac_matches(&key, "a", peer_id, my_id, &mac) => {}
         Msg::PairConfirm { .. } => {
-            send(stream, &Msg::Error { message: "The code didn't match.".into() }).await.ok();
+            send(stream, &Msg::Error { message: WrongCode.to_string() }).await.ok();
             return Err(wrong_code());
         }
         other => return Err(unexpected(other)),

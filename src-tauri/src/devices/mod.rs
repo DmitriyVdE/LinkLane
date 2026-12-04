@@ -67,6 +67,8 @@ const OTHER_VERSION: &str = "Update LinkLane on both devices to the same version
 /// Longest device name, in bytes. mDNS carries it in a TXT entry of at most
 /// 255 bytes (with `name=`), so this leaves plenty of room.
 const MAX_NAME_BYTES: usize = 100;
+/// Longest error message from another device that is shown, in bytes.
+const MAX_PEER_TEXT_BYTES: usize = 300;
 
 /// What the device service needs from the app.
 pub trait Hooks: Send + Sync + 'static {
@@ -850,6 +852,8 @@ impl Service {
         }
         let deadline = tokio::time::Instant::now() + DIAL_BUDGET;
         let mut last_error = String::from("It didn't answer in time.");
+        // Worth more than why a later address failed: says what to check.
+        let mut impostor = false;
 
         for (addr, via) in plan {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -867,6 +871,7 @@ impl Service {
             let tls = match timeout(STEP_TIMEOUT.min(left), self.connector.connect(wire::server_name(), tcp)).await {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(e)) => {
+                    log::warn!("devices: TLS with {addr} failed: {e}");
                     last_error = friendly(&e);
                     continue;
                 }
@@ -876,7 +881,8 @@ impl Service {
                 }
             };
             if wire::peer_id(tls.get_ref().1.peer_certificates()).as_deref() != Some(id) {
-                last_error = "Another device answered at its address.".into();
+                log::warn!("devices: another device answered at {addr}");
+                impostor = true;
                 continue;
             }
             // From here on it is the right device: its errors count.
@@ -887,7 +893,7 @@ impl Service {
             let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
                 Ok(Ok(Msg::Hello { v, name })) if v == wire::VERSION => peer_name(&name),
                 Ok(Ok(Msg::Hello { .. })) => return Err(OTHER_VERSION.into()),
-                Ok(Ok(Msg::Error { message })) => return Err(message),
+                Ok(Ok(Msg::Error { message })) => return Err(peer_text(&message)),
                 Ok(Ok(_)) => return Err("Unexpected answer.".into()),
                 Ok(Err(e)) => return Err(friendly(&e)),
                 Err(_) => return Err(NO_ANSWER.into()),
@@ -895,6 +901,9 @@ impl Service {
             self.last_good.lock().unwrap().insert(id.to_string(), addr);
             self.update_linked_name(id, &name);
             return Ok((tls, name));
+        }
+        if impostor {
+            return Err("Another device answered at its address.".into());
         }
         Err(last_error)
     }
@@ -973,7 +982,7 @@ impl Service {
                 });
                 Ok(())
             }
-            Ok(Ok(Msg::Error { message })) => Err(message),
+            Ok(Ok(Msg::Error { message })) => Err(peer_text(&message)),
             Ok(Ok(_)) => Err("Unexpected answer.".into()),
             Ok(Err(e)) => Err(friendly(&e)),
             Err(_) => Err(NO_ANSWER.into()),
@@ -1283,6 +1292,11 @@ impl Service {
 /// spaces, at most `MAX_NAME_BYTES` long. Names from other devices go through
 /// it too.
 pub(crate) fn clean_name(raw: &str) -> String {
+    clean_text(raw, MAX_NAME_BYTES)
+}
+
+/// `raw` on one line, without hidden characters, at most `max` bytes.
+fn clean_text(raw: &str, max: usize) -> String {
     let mut name = String::new();
     for word in raw
         .split(|c: char| c.is_whitespace() || c.is_control())
@@ -1290,9 +1304,9 @@ pub(crate) fn clean_name(raw: &str) -> String {
         .filter(|w| !w.is_empty())
     {
         let sep = if name.is_empty() { "" } else { " " };
-        if name.len() + sep.len() + word.len() > MAX_NAME_BYTES {
+        if name.len() + sep.len() + word.len() > max {
             // Cut the last word at a character boundary.
-            let room = MAX_NAME_BYTES.saturating_sub(name.len() + sep.len());
+            let room = max.saturating_sub(name.len() + sep.len());
             let cut = (0..=room.min(word.len())).rev().find(|i| word.is_char_boundary(*i)).unwrap_or(0);
             if cut > 0 {
                 name.push_str(sep);
@@ -1316,6 +1330,17 @@ fn peer_name(raw: &str) -> String {
     }
 }
 
+/// An error message another device sent, cleaned like a name (it is shown
+/// as is), or a stand-in.
+fn peer_text(raw: &str) -> String {
+    let text = clean_text(raw, MAX_PEER_TEXT_BYTES);
+    if text.is_empty() {
+        "It reported an error.".into()
+    } else {
+        text
+    }
+}
+
 /// Bidi controls and invisible characters that have no place in a name.
 fn is_hidden_char(c: char) -> bool {
     matches!(
@@ -1335,14 +1360,16 @@ fn friendly(e: &io::Error) -> String {
     use io::ErrorKind::*;
     log::debug!("devices: {e:?}");
     if let Some(said) = e.get_ref().and_then(|inner| inner.downcast_ref::<wire::PeerSaid>()) {
-        return said.0.clone();
+        return peer_text(&said.0);
+    }
+    if e.get_ref().is_some_and(|inner| inner.is::<pairing::WrongCode>()) {
+        return pairing::WrongCode.to_string();
     }
     if e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) {
         return "The secure connection failed. Try again, or link the devices again.".into();
     }
     match e.kind() {
-        // Our own messages, e.g. a wrong code.
-        PermissionDenied => e.to_string(),
+        PermissionDenied => "This computer blocked the connection. Check its firewall.".into(),
         TimedOut | WouldBlock => NO_ANSWER.into(),
         ConnectionRefused => "It refused the connection. Check that LinkLane is running on it.".into(),
         ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | NotConnected => {
@@ -1363,7 +1390,7 @@ async fn answer(tls: &mut Tls) -> Result<(), String> {
 fn answer_from(received: Result<io::Result<Msg>, tokio::time::error::Elapsed>) -> Result<(), String> {
     match received {
         Ok(Ok(Msg::Ok)) => Ok(()),
-        Ok(Ok(Msg::Error { message })) => Err(message),
+        Ok(Ok(Msg::Error { message })) => Err(peer_text(&message)),
         Ok(Ok(_)) => Err("Unexpected answer.".into()),
         Ok(Err(e)) => Err(friendly(&e)),
         Err(_) => Err(NO_ANSWER.into()),

@@ -234,6 +234,19 @@ async fn refuses_another_device_at_the_address() {
     let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
     assert!(err.contains("Another device"), "{err}");
     assert!(c.hooks.code.lock().unwrap().is_none());
+
+    // Also when an address tried after it fails in another way.
+    a.service.set_peer(
+        "b.test".into(),
+        Peer {
+            id: b.service.my_id().to_string(),
+            name: "PC".into(),
+            addrs: vec![Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)],
+            port: c.port,
+        },
+    );
+    let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
+    assert!(err.contains("Another device"), "{err}");
 }
 
 #[tokio::test]
@@ -419,6 +432,18 @@ fn closed_port() -> u16 {
 fn turns_network_errors_into_sentences() {
     let said = io::Error::other(wire::PeerSaid("The code didn't match.".into()));
     assert_eq!(friendly(&said), "The code didn't match.");
+    // Another device's words are shown on one line, without hidden
+    // characters, and not at any length.
+    let said = io::Error::other(wire::PeerSaid(format!("Bad\n\u{202E}news {}", "x".repeat(1000))));
+    let shown = friendly(&said);
+    assert!(shown.starts_with("Bad news x") && shown.len() <= MAX_PEER_TEXT_BYTES, "{shown}");
+    assert_eq!(friendly(&io::Error::other(wire::PeerSaid("\u{200B}".into()))), "It reported an error.");
+    assert_eq!(answer_from(Ok(Ok(Msg::Error { message: "No\r\nway".into() }))), Err("No way".to_string()));
+    let wrong = io::Error::other(pairing::WrongCode);
+    assert_eq!(friendly(&wrong), "The code didn't match.");
+    // Not our own text for a system error.
+    let denied = io::Error::new(io::ErrorKind::PermissionDenied, "os error 13");
+    assert!(!friendly(&denied).contains("os error"));
     let pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe (os error 32)");
     assert_eq!(friendly(&pipe), "The connection was cut off.");
     let tls = io::Error::new(io::ErrorKind::InvalidData, rustls::Error::DecryptError);
