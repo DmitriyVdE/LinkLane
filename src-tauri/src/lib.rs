@@ -6,7 +6,7 @@ mod tray;
 
 use commands::apps::{get_installed_apps, get_installed_app_count, rescan_apps};
 use commands::browser::{
-    copy_url_to_clipboard, factory_reset, is_default_browser, launch_browser,
+    copy_url_to_clipboard, factory_reset, get_current_url, is_default_browser, launch_browser,
     set_as_default_browser,
 };
 use commands::settings::{
@@ -33,6 +33,7 @@ pub fn run() {
             get_installed_app_count,
             rescan_apps,
             launch_browser,
+            get_current_url,
             copy_url_to_clipboard,
             is_default_browser,
             set_as_default_browser,

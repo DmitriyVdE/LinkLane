@@ -4,13 +4,34 @@ use tauri::State;
 use crate::apps::known_apps;
 use crate::state::AppState;
 
+/// The URL LinkLane received last. The picker asks for it when it loads,
+/// because on a cold start the `url-opened` event is sent before the picker
+/// listens for it.
+#[tauri::command]
+pub fn get_current_url(state: State<'_, AppState>) -> String {
+    state.current_url.lock().unwrap().clone()
+}
+
+/// Whether `url` can be handed to `open`. An empty string must never reach it:
+/// `open -a <app> ""` opens the working directory (`/` for an app started by
+/// macOS), so the browser shows `file:///` instead of the link.
+pub(crate) fn is_launchable_url(url: &str) -> bool {
+    let url = url.trim();
+    !url.is_empty() && url::Url::parse(url).is_ok()
+}
+
 #[tauri::command]
 pub fn launch_browser(
     app_name: String,
     url: String,
     is_private: bool,
     is_background: bool,
-) {
+) -> Result<(), String> {
+    if !is_launchable_url(&url) {
+        log::warn!("launch_browser: refusing to open {:?} in {}", url, app_name);
+        return Err(format!("Not a URL LinkLane can open: {:?}", url));
+    }
+
     let known = known_apps();
 
     let mut args: Vec<String> = vec!["-a".to_string(), app_name.clone()];
@@ -45,6 +66,8 @@ pub fn launch_browser(
         .args(&args)
         .spawn()
         .ok();
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -121,4 +144,28 @@ pub fn factory_reset(app: tauri::AppHandle, state: State<'_, AppState>) {
 
     use tauri::Emitter;
     app.emit("apps-updated", ()).ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_launchable_url;
+
+    #[test]
+    fn refuses_an_empty_url() {
+        assert!(!is_launchable_url(""));
+        assert!(!is_launchable_url("   "));
+    }
+
+    #[test]
+    fn refuses_text_that_is_not_a_url() {
+        assert!(!is_launchable_url("example.com"));
+        assert!(!is_launchable_url("/Users/someone"));
+    }
+
+    #[test]
+    fn accepts_web_and_file_urls() {
+        assert!(is_launchable_url("https://example.com/a?b=c#d"));
+        assert!(is_launchable_url("http://localhost:5173"));
+        assert!(is_launchable_url("file:///Users/someone/page.html"));
+    }
 }

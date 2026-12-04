@@ -5,7 +5,6 @@ use crate::settings::Settings;
 
 pub struct AppState {
     pub settings: Mutex<Settings>,
-    #[allow(dead_code)]
     pub current_url: Mutex<String>,
     pub icons: Mutex<HashMap<String, String>>,
 }
