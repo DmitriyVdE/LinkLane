@@ -287,3 +287,22 @@ fn turns_network_errors_into_sentences() {
     let tls = io::Error::new(io::ErrorKind::InvalidData, rustls::Error::DecryptError);
     assert!(friendly(&tls).starts_with("The secure connection failed."));
 }
+
+#[tokio::test]
+async fn drops_connections_over_the_limit() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    // Idle connections that never start TLS.
+    let mut idle = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        idle.push(TcpStream::connect((Ipv4Addr::LOCALHOST, b.port)).await.unwrap());
+    }
+    assert!(eventually(|| b.service.handlers.available_permits() == 0).await);
+    assert!(a.service.send_link(b.service.my_id(), "https://example.com").await.is_err());
+    assert!(b.hooks.opened.lock().unwrap().is_empty());
+
+    drop(idle);
+    assert!(eventually(|| b.service.handlers.available_permits() == MAX_CONNECTIONS).await);
+    a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap();
+}

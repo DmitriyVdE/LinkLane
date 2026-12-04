@@ -33,6 +33,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shown code waits for the other device.
 const CODE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Connections handled at once; more are dropped. Linking holds one for up
+/// to `CODE_TIMEOUT`, a link a fraction of a second.
+const MAX_CONNECTIONS: usize = 16;
+/// Longest any one incoming connection may take.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(150);
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// At most this many addresses are tried per connection, within this time,
 /// so made-up mDNS records can't hold up a send for long.
 const MAX_DIAL_ADDRS: usize = 4;
@@ -108,6 +115,8 @@ pub struct Service {
     discovery: Mutex<Option<Discovery>>,
     listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     listening_port: Mutex<Option<u16>>,
+    /// Limits the connections handled at once.
+    handlers: Arc<tokio::sync::Semaphore>,
     /// Tests: accept 127.0.0.1 (normal use refuses it) and stay off mDNS.
     testing: bool,
 }
@@ -135,6 +144,7 @@ impl Service {
             discovery: Mutex::new(None),
             listener: Mutex::new(None),
             listening_port: Mutex::new(None),
+            handlers: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             testing,
         }))
     }
@@ -515,14 +525,32 @@ impl Service {
     // ---- Incoming ----
 
     async fn serve(self: Arc<Self>, listener: TcpListener) {
+        let mut backoff = ACCEPT_BACKOFF_MIN;
         loop {
-            let Ok((tcp, from)) = listener.accept().await else {
+            let (tcp, from) = match listener.accept().await {
+                Ok(accepted) => {
+                    backoff = ACCEPT_BACKOFF_MIN;
+                    accepted
+                }
+                Err(e) => {
+                    // E.g. out of file handles: wait instead of spinning.
+                    log::warn!("devices: accept failed: {e}");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                    continue;
+                }
+            };
+            let Ok(permit) = self.handlers.clone().try_acquire_owned() else {
+                log::debug!("devices: too many connections, dropping the one from {from}");
                 continue;
             };
             let service = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = service.handle(tcp).await {
-                    log::debug!("devices: connection from {from}: {e}");
+                let _permit = permit;
+                match timeout(CONNECTION_TIMEOUT, service.handle(tcp)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::debug!("devices: connection from {from}: {e}"),
+                    Err(_) => log::debug!("devices: connection from {from} took too long"),
                 }
             });
         }
