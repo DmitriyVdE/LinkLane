@@ -22,8 +22,9 @@ use super::identity::{device_id, Identity};
 /// Protocol version, sent in `hello`.
 pub const VERSION: u32 = 1;
 
-/// Largest message accepted, so a bad peer can't make us allocate much.
-const MAX_LEN: usize = 64 * 1024;
+/// Largest message sent or accepted, so a bad peer can't make us allocate
+/// much.
+pub const MAX_LEN: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -45,6 +46,9 @@ pub enum Msg {
 
 pub async fn send<S: AsyncWrite + Unpin>(stream: &mut S, msg: &Msg) -> io::Result<()> {
     let body = serde_json::to_vec(msg).map_err(io::Error::other)?;
+    if body.len() > MAX_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "message too large"));
+    }
     stream.write_all(&(body.len() as u32).to_be_bytes()).await?;
     stream.write_all(&body).await?;
     stream.flush().await
@@ -186,6 +190,20 @@ mod tests {
     async fn refuses_a_huge_message() {
         let (mut a, mut b) = tokio::io::duplex(1024);
         a.write_all(&(10_000_000u32).to_be_bytes()).await.unwrap();
-        assert!(recv(&mut b).await.is_err());
+        // `a` stays open: without the limit, `recv` would wait for the body
+        // instead of failing, and the timeout catches that.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), recv(&mut b)).await;
+        let err = result.expect("refused at once").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(a);
+    }
+
+    #[tokio::test]
+    async fn doesnt_send_a_huge_message() {
+        let (mut a, _b) = tokio::io::duplex(1024);
+        let msg = Msg::OpenLink { url: format!("https://example.com/{}", "a".repeat(MAX_LEN)) };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), send(&mut a, &msg)).await;
+        let err = result.expect("refused at once").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -193,3 +193,13 @@ async fn caps_and_cleans_names_from_other_devices() {
     let seen = b.service.view().linked[0].name.clone();
     assert!(seen.starts_with("Evilx") && seen.len() == MAX_NAME_BYTES, "{seen}");
 }
+
+#[tokio::test]
+async fn says_when_a_link_is_too_long_to_send() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    let url = format!("https://example.com/?q={}", "a".repeat(70_000));
+    let err = a.service.send_link(b.service.my_id(), &url).await.unwrap_err();
+    assert!(err.contains("too long"), "{err}");
+}

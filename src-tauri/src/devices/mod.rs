@@ -352,6 +352,10 @@ impl Service {
         if !is_web_url(url) {
             return Err("Only web links can be sent.".into());
         }
+        // The message around the link takes a few dozen bytes more.
+        if url.len() > wire::MAX_LEN - 1024 {
+            return Err("This link is too long to send to another device (over 63 KB).".into());
+        }
         if !self.store.lock().unwrap().is_linked(id) {
             return Err("That device isn't linked.".into());
         }
