@@ -24,18 +24,26 @@ export default function PickerWindow() {
   const onlineDevices = devices?.linked.filter((d) => d.online) ?? [];
   const itemCount = visibleApps.length + onlineDevices.length;
   const [sendingTo, setSendingTo] = useState<string | null>(null);
+  // Counts the links shown, so a send that finishes after the next link
+  // came in doesn't hide that picker or show its error over it.
+  const shownLink = useRef(0);
 
   // Sends the link to a linked device, whose own picker then opens.
   const sendToDevice = useCallback(
     async (device: DeviceView) => {
       if (!url || sendingTo) return;
+      const link = shownLink.current;
       setSendingTo(device.id);
       try {
         await invoke("send_to_device", { id: device.id, url });
-        await getCurrentWebviewWindow().hide();
+        if (shownLink.current === link) await getCurrentWebviewWindow().hide();
       } catch (err) {
-        setNoUrlMessage(`Couldn't open it on ${device.name}. ${err}`);
-        setTimeout(() => setNoUrlMessage(""), 3000);
+        if (shownLink.current === link) {
+          setNoUrlMessage(`Couldn't open it on ${device.name}. ${err}`);
+          setTimeout(() => {
+            if (shownLink.current === link) setNoUrlMessage("");
+          }, 3000);
+        }
       } finally {
         setSendingTo(null);
       }
@@ -44,6 +52,7 @@ export default function PickerWindow() {
   );
 
   const handleUrlOpened = useCallback((payload: string) => {
+    shownLink.current++;
     setUrl(payload);
     setNoUrlMessage("");
     setFocusedIndex(0);
