@@ -228,7 +228,7 @@ pub struct Service {
     outgoing_generation: Mutex<u64>,
     discovery: Mutex<Option<Discovery>>,
     /// mDNS goodbyes still being sent, in the background.
-    withdrawing: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    goodbyes: Arc<Goodbyes>,
     /// Quitting: never listens again.
     stopped_for_good: std::sync::atomic::AtomicBool,
     listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -279,7 +279,7 @@ impl Service {
             outgoing: Mutex::new(None),
             outgoing_generation: Mutex::new(0),
             discovery: Mutex::new(None),
-            withdrawing: Mutex::new(Vec::new()),
+            goodbyes: Arc::new(Goodbyes::default()),
             stopped_for_good: std::sync::atomic::AtomicBool::new(false),
             listener: Mutex::new(None),
             run: Mutex::new(0),
@@ -345,13 +345,16 @@ impl Service {
     /// sent, and never starts listening again (a late call can't bring the
     /// device back while the app exits).
     pub fn stop_for_good(&self) {
-        self.stopped_for_good.store(true, std::sync::atomic::Ordering::SeqCst);
         self.stop(true);
     }
 
-    fn stop(&self, wait: bool) {
-        let discovery = {
+    fn stop(&self, for_good: bool) {
+        {
             let mut run = self.run.lock().unwrap();
+            if for_good {
+                // Under the run lock, which `listen` checks it under.
+                self.stopped_for_good.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             *run += 1;
             // Before `running()` turns false, and under the run lock, so no
             // run sets them again.
@@ -360,31 +363,25 @@ impl Service {
             if let Some(listener) = self.listener.lock().unwrap().take() {
                 listener.abort();
             }
-            self.discovery.lock().unwrap().take()
-        };
-        if let Some(discovery) = discovery {
-            let withdraw = std::thread::spawn(move || discovery.shutdown());
-            self.withdrawing.lock().unwrap().push(withdraw);
-        }
-        if wait {
-            for withdraw in std::mem::take(&mut *self.withdrawing.lock().unwrap()) {
-                withdraw.join().ok();
+            // Counted under the run lock, so a run that starts after this
+            // always sees it.
+            if let Some(discovery) = self.discovery.lock().unwrap().take() {
+                self.goodbyes.send(move || discovery.shutdown());
             }
+        }
+        if for_good {
+            // Also those a new run was already waiting for.
+            self.goodbyes.wait(GOODBYE_WAIT);
         }
     }
 
-    /// Waits until earlier goodbyes are sent, so one can't arrive after this
-    /// device announced itself again and make others drop it.
+    /// Waits (a bounded time) until earlier goodbyes are sent, so one can't
+    /// arrive after this device announced itself again and make others
+    /// drop it.
     async fn withdrawn(&self) {
-        let pending = std::mem::take(&mut *self.withdrawing.lock().unwrap());
-        if !pending.is_empty() {
-            tokio::task::spawn_blocking(move || {
-                for withdraw in pending {
-                    withdraw.join().ok();
-                }
-            })
-            .await
-            .ok();
+        if self.goodbyes.pending() {
+            let goodbyes = self.goodbyes.clone();
+            tokio::task::spawn_blocking(move || goodbyes.wait(GOODBYE_WAIT)).await.ok();
         }
     }
 
@@ -507,10 +504,10 @@ impl Service {
 
     /// (Re)starts the listeners on the chosen port and announces it.
     fn listen(self: &Arc<Self>) {
+        let mut run = self.run.lock().unwrap();
         if self.stopped_for_good.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let mut run = self.run.lock().unwrap();
         *run += 1;
         if let Some(old) = self.listener.lock().unwrap().take() {
             old.abort();
@@ -1429,6 +1426,39 @@ async fn linger(tls: &mut Tls) {
 
 async fn reply_error(tls: &mut Tls, message: &str) -> io::Result<()> {
     send(tls, &Msg::Error { message: message.into() }).await
+}
+
+/// Longest wait for mDNS goodbyes (each takes up to a second).
+const GOODBYE_WAIT: Duration = Duration::from_secs(2);
+
+/// mDNS goodbyes being sent on their own threads.
+#[derive(Default)]
+struct Goodbyes {
+    pending: Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+impl Goodbyes {
+    /// Runs `goodbye` on its own thread.
+    fn send(self: &Arc<Self>, goodbye: impl FnOnce() + Send + 'static) {
+        *self.pending.lock().unwrap() += 1;
+        let this = self.clone();
+        std::thread::spawn(move || {
+            goodbye();
+            *this.pending.lock().unwrap() -= 1;
+            this.done.notify_all();
+        });
+    }
+
+    fn pending(&self) -> bool {
+        *self.pending.lock().unwrap() > 0
+    }
+
+    /// Waits until all are sent, or `max` passed.
+    fn wait(&self, max: Duration) {
+        let pending = self.pending.lock().unwrap();
+        let _ = self.done.wait_timeout_while(pending, max, |n| *n > 0);
+    }
 }
 
 /// Telling an unlinked device (`Service::tell_unlinked`).

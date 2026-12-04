@@ -670,6 +670,27 @@ async fn stays_offline_once_stopped_for_good() {
 }
 
 #[test]
+fn waits_for_goodbyes_a_bounded_time() {
+    let goodbyes = Arc::new(Goodbyes::default());
+    let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = sent.clone();
+    goodbyes.send(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(goodbyes.pending());
+    goodbyes.wait(Duration::from_secs(5));
+    assert!(sent.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!goodbyes.pending());
+
+    // One that hangs doesn't hold up quitting for long.
+    goodbyes.send(|| std::thread::sleep(Duration::from_secs(3)));
+    let started = Instant::now();
+    goodbyes.wait(Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn starts_offline_with_nothing_linked() {
     let dir = std::env::temp_dir().join(format!("linklane-dev-offline-{}", rand::random::<u32>()));
     let service = Service::build(dir.clone(), Arc::new(TestHooks::default()), true).unwrap();
