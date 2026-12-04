@@ -52,8 +52,10 @@ pub fn run() {
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(log::LevelFilter::Debug)
-                // mDNS logs every packet at debug level.
+                // mDNS logs every packet at debug level, rustls every TLS
+                // handshake (one per linked device every few seconds).
                 .level_for("mdns_sd", log::LevelFilter::Info)
+                .level_for("rustls", log::LevelFilter::Info)
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
