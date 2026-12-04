@@ -1,5 +1,6 @@
 mod apps;
 mod commands;
+mod devices;
 mod platform;
 mod settings;
 mod state;
@@ -72,6 +73,13 @@ pub fn run() {
             set_app_hotkey,
             set_app_hotkeys,
             resize_picker,
+            devices::commands::get_devices,
+            devices::commands::set_device_name,
+            devices::commands::start_device_link,
+            devices::commands::finish_device_link,
+            devices::commands::cancel_device_link,
+            devices::commands::unlink_device,
+            devices::commands::send_to_device,
         ])
         .setup(|app| {
             // Hide from dock (agent app)
@@ -111,6 +119,18 @@ pub fn run() {
             #[cfg(windows)]
             if let Some(url) = platform::url_from_args(&std::env::args().collect::<Vec<_>>()) {
                 handle_incoming_url(app.handle(), &url);
+            }
+
+            // Linked devices on the local network.
+            match devices::Service::new(
+                settings::app_dir(),
+                std::sync::Arc::new(devices::commands::AppHooks(app.handle().clone())),
+            ) {
+                Ok(service) => {
+                    service.start();
+                    app.manage(service);
+                }
+                Err(e) => log::warn!("devices: not started: {e}"),
             }
 
             // Initial scan: populate installed apps + icons in background

@@ -18,3 +18,19 @@ export interface InstalledApp {
   icon: string | null;
   is_hidden: boolean;
 }
+
+/** Another computer running LinkLane. */
+export interface DeviceView {
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+export interface DevicesView {
+  /** This device. */
+  id: string;
+  name: string;
+  linked: DeviceView[];
+  /** Found on the network, not linked yet. */
+  nearby: DeviceView[];
+}

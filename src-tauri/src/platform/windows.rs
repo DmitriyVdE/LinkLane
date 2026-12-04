@@ -36,6 +36,11 @@ pub fn installed_app_names() -> Vec<String> {
     browsers().into_iter().map(|b| b.name).collect()
 }
 
+/// The computer's name.
+pub fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string())
+}
+
 pub fn lists_only_browsers() -> bool {
     true
 }

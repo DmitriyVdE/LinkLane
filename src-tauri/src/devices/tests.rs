@@ -1,0 +1,155 @@
+//! Two device services on 127.0.0.1 linking and sending links.
+
+use super::*;
+
+#[derive(Default)]
+struct TestHooks {
+    opened: Mutex<Vec<String>>,
+    code: Mutex<Option<String>>,
+}
+
+impl Hooks for TestHooks {
+    fn open_link(&self, url: &str) {
+        self.opened.lock().unwrap().push(url.to_string());
+    }
+    fn show_code(&self, _from: &str, code: &str) {
+        *self.code.lock().unwrap() = Some(code.to_string());
+    }
+    fn code_done(&self) {}
+    fn changed(&self) {}
+}
+
+struct Device {
+    service: Arc<Service>,
+    hooks: Arc<TestHooks>,
+    port: u16,
+    dir: PathBuf,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+async fn device(name: &str) -> Device {
+    let dir = std::env::temp_dir().join(format!("linklane-dev-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
+    let hooks = Arc::new(TestHooks::default());
+    let service = Service::build(dir.clone(), hooks.clone(), true).unwrap();
+    service.set_name(name);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(service.clone().serve(listener));
+    Device { service, hooks, port, dir }
+}
+
+/// Lets `a` find `b`, as mDNS would.
+fn introduce(a: &Device, b: &Device) {
+    a.service.set_peer(
+        format!("{}.test", b.service.my_id()),
+        Peer {
+            id: b.service.my_id().to_string(),
+            name: b.service.name(),
+            addrs: vec![Ipv4Addr::LOCALHOST],
+            port: b.port,
+        },
+    );
+}
+
+async fn eventually(check: impl Fn() -> bool) -> bool {
+    for _ in 0..100 {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+async fn link(a: &Device, b: &Device) {
+    a.service.start_link(b.service.my_id()).await.unwrap();
+    let code = b.hooks.code.lock().unwrap().clone().unwrap();
+    a.service.finish_link(&code).await.unwrap();
+    let a_id = a.service.my_id().to_string();
+    assert!(eventually(|| b.service.store.lock().unwrap().is_linked(&a_id)).await);
+}
+
+#[tokio::test]
+async fn links_with_the_code_and_sends_a_link() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+
+    let view = a.service.view();
+    assert_eq!(view.linked.len(), 1);
+    assert_eq!(view.linked[0].name, "PC");
+    assert!(view.linked[0].online);
+    assert_eq!(b.service.view().linked[0].name, "Mac");
+
+    a.service.send_link(b.service.my_id(), "https://example.com/?q=1").await.unwrap();
+    assert_eq!(*b.hooks.opened.lock().unwrap(), ["https://example.com/?q=1"]);
+}
+
+#[tokio::test]
+async fn a_wrong_code_links_nothing() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    a.service.start_link(b.service.my_id()).await.unwrap();
+    let code = b.hooks.code.lock().unwrap().clone().unwrap();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    assert!(a.service.finish_link(wrong).await.is_err());
+
+    assert!(a.service.view().linked.is_empty());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(b.service.view().linked.is_empty());
+    // The shown code is gone, so another try can start.
+    assert!(!*b.service.showing_code.lock().unwrap());
+}
+
+#[tokio::test]
+async fn refuses_links_from_a_device_it_isnt_linked_with() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    // a thinks it is linked, b never agreed.
+    a.service.store.lock().unwrap().link(b.service.my_id(), "PC");
+    let err = a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap_err();
+    assert!(err.contains("isn't linked"), "{err}");
+    assert!(b.hooks.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn refuses_non_web_links() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    assert!(a.service.send_link(b.service.my_id(), "file:///etc/passwd").await.is_err());
+    assert!(b.hooks.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unlinking_tells_the_other_device() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    a.service.unlink(b.service.my_id()).await;
+    assert!(a.service.view().linked.is_empty());
+    assert!(b.service.view().linked.is_empty());
+}
+
+#[tokio::test]
+async fn refuses_another_device_at_the_address() {
+    let (a, b, c) = (device("Mac").await, device("PC").await, device("Other").await);
+    // a expects b, but c answers at that address.
+    a.service.set_peer(
+        "b.test".into(),
+        Peer {
+            id: b.service.my_id().to_string(),
+            name: "PC".into(),
+            addrs: vec![Ipv4Addr::LOCALHOST],
+            port: c.port,
+        },
+    );
+    let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
+    assert!(err.contains("Another device"), "{err}");
+    assert!(c.hooks.code.lock().unwrap().is_none());
+}

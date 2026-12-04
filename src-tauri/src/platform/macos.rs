@@ -24,6 +24,17 @@ pub fn installed_app_names() -> Vec<String> {
     }
 }
 
+/// The computer's name as set in System Settings → General → Sharing.
+pub fn computer_name() -> String {
+    Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Mac".to_string())
+}
+
 /// `/Applications` holds every app, so the names are filtered by the known
 /// browsers.
 pub fn lists_only_browsers() -> bool {

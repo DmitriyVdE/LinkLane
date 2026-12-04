@@ -1,16 +1,18 @@
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import GeneralTab from "./GeneralTab";
+import DevicesTab, { type LinkCode } from "./DevicesTab";
 import { useTauriEvent } from "../../hooks/useTauriEvent";
 
 const AppsTab = lazy(() => import("./AppsTab"));
 const AboutTab = lazy(() => import("./AboutTab"));
 
-type Tab = "general" | "apps" | "about";
+type Tab = "general" | "apps" | "devices" | "about";
 
 const tabs: { id: Tab; label: string }[] = [
   { id: "general", label: "General" },
   { id: "apps", label: "Apps" },
+  { id: "devices", label: "Devices" },
   { id: "about", label: "About" },
 ];
 
@@ -27,6 +29,17 @@ export default function PreferencesWindow() {
     setUpdateCheckRequest((n) => n + 1);
   }, []);
   useTauriEvent<null>("check-for-updates", onCheckForUpdates);
+
+  // Another computer asked to link: show the code on the Devices tab. Kept
+  // here so the code isn't missed while that tab isn't shown.
+  const [incomingCode, setIncomingCode] = useState<LinkCode | null>(null);
+  const onLinkCode = useCallback((code: LinkCode) => {
+    setIncomingCode(code);
+    setActiveTab("devices");
+  }, []);
+  const onLinkCodeDone = useCallback(() => setIncomingCode(null), []);
+  useTauriEvent<LinkCode>("device-link-code", onLinkCode);
+  useTauriEvent<null>("device-link-code-done", onLinkCodeDone);
 
   useEffect(() => {
     if (activeTab === "apps") {
@@ -99,6 +112,10 @@ export default function PreferencesWindow() {
             </Suspense>
           </div>
         )}
+
+        <div className={activeTab === "devices" ? "block" : "hidden"}>
+          <DevicesTab incomingCode={incomingCode} />
+        </div>
 
         {aboutTabVisited && (
           <div className={activeTab === "about" ? "block" : "hidden"}>

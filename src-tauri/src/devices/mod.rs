@@ -1,0 +1,468 @@
+//! Linked devices: send a link to LinkLane on another computer on the local
+//! network, where its picker opens. Kept in its own module so the fork stays
+//! easy to rebase on upstream.
+
+mod discovery;
+mod identity;
+mod net;
+mod pairing;
+mod wire;
+
+pub mod commands;
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use discovery::Discovery;
+use identity::{Identity, Store};
+use wire::{recv, send, Msg};
+
+/// Preferred listening port; the next free one is used when it's taken.
+const PORT: u16 = 47821;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a shown code waits for the other device.
+const CODE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What the device service needs from the app.
+pub trait Hooks: Send + Sync + 'static {
+    /// A linked device sent a link.
+    fn open_link(&self, url: &str);
+    /// Another device wants to link: show this code.
+    fn show_code(&self, from: &str, code: &str);
+    /// The code is no longer needed (linked, wrong code or timed out).
+    fn code_done(&self);
+    /// The list of devices changed.
+    fn changed(&self);
+}
+
+/// Another LinkLane found on the network.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Peer {
+    pub id: String,
+    pub name: String,
+    pub addrs: Vec<Ipv4Addr>,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceView {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DevicesView {
+    pub id: String,
+    pub name: String,
+    pub linked: Vec<DeviceView>,
+    pub nearby: Vec<DeviceView>,
+}
+
+type Tls = tokio_rustls::TlsStream<TcpStream>;
+
+/// A link being made from this side: connected, waiting for the code.
+struct Outgoing {
+    peer_id: String,
+    peer_name: String,
+    stream: Tls,
+}
+
+pub struct Service {
+    me: Identity,
+    dir: PathBuf,
+    store: Mutex<Store>,
+    /// Found devices by mDNS full name (a device on two adapters is one name).
+    peers: Mutex<HashMap<String, Peer>>,
+    hooks: Arc<dyn Hooks>,
+    connector: TlsConnector,
+    acceptor: TlsAcceptor,
+    showing_code: Mutex<bool>,
+    outgoing: tokio::sync::Mutex<Option<Outgoing>>,
+    discovery: Mutex<Option<Discovery>>,
+    /// Tests run on 127.0.0.1, which normal use refuses.
+    allow_loopback: bool,
+}
+
+impl Service {
+    pub fn new(dir: PathBuf, hooks: Arc<dyn Hooks>) -> io::Result<Arc<Service>> {
+        Self::build(dir, hooks, false)
+    }
+
+    fn build(dir: PathBuf, hooks: Arc<dyn Hooks>, allow_loopback: bool) -> io::Result<Arc<Service>> {
+        let me = identity::load_or_create(&dir)?;
+        let connector = TlsConnector::from(wire::client_config(&me).map_err(io::Error::other)?);
+        let acceptor = TlsAcceptor::from(wire::server_config(&me).map_err(io::Error::other)?);
+        Ok(Arc::new(Service {
+            store: Mutex::new(Store::load(&dir)),
+            me,
+            dir,
+            peers: Mutex::new(HashMap::new()),
+            hooks,
+            connector,
+            acceptor,
+            showing_code: Mutex::new(false),
+            outgoing: tokio::sync::Mutex::new(None),
+            discovery: Mutex::new(None),
+            allow_loopback,
+        }))
+    }
+
+    /// Starts listening and announcing. Runs on Tauri's async runtime.
+    pub fn start(self: &Arc<Self>) {
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
+                Ok(l) => l,
+                Err(_) => match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log::warn!("devices: can't listen: {e}");
+                        return;
+                    }
+                },
+            };
+            let port = listener.local_addr().map(|a| a.port()).unwrap_or(PORT);
+            log::info!("devices: listening on port {port}");
+            match Discovery::start(&service, port) {
+                Ok(d) => *service.discovery.lock().unwrap() = Some(d),
+                Err(e) => log::warn!("devices: mDNS unavailable: {e}"),
+            }
+            service.serve(listener).await;
+        });
+    }
+
+    pub fn my_id(&self) -> &str {
+        &self.me.id
+    }
+
+    /// This device's name as others see it.
+    pub fn name(&self) -> String {
+        self.store
+            .lock()
+            .unwrap()
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(crate::platform::computer_name)
+    }
+
+    pub fn set_name(&self, name: &str) {
+        let name = name.trim();
+        {
+            let mut store = self.store.lock().unwrap();
+            store.name = (!name.is_empty()).then(|| name.to_string());
+            store.save(&self.dir);
+        }
+        if let Some(d) = self.discovery.lock().unwrap().as_mut() {
+            d.announce(&self.me.id, &self.name()).ok();
+        }
+        self.hooks.changed();
+    }
+
+    pub fn view(&self) -> DevicesView {
+        let store = self.store.lock().unwrap().clone();
+        let peers = self.peers.lock().unwrap();
+        let online = |id: &str| peers.values().any(|p| p.id == id);
+
+        let linked = store
+            .linked
+            .iter()
+            .map(|d| DeviceView {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                online: online(&d.id),
+            })
+            .collect();
+
+        let mut nearby: Vec<DeviceView> = Vec::new();
+        for peer in peers.values() {
+            if !store.is_linked(&peer.id) && !nearby.iter().any(|d| d.id == peer.id) {
+                nearby.push(DeviceView {
+                    id: peer.id.clone(),
+                    name: peer.name.clone(),
+                    online: true,
+                });
+            }
+        }
+        nearby.sort_by(|a, b| a.name.cmp(&b.name));
+
+        DevicesView {
+            id: self.me.id.clone(),
+            name: self.name(),
+            linked,
+            nearby,
+        }
+    }
+
+    pub(crate) fn set_peer(&self, key: String, peer: Peer) {
+        {
+            // Keep a linked device's name current.
+            let mut store = self.store.lock().unwrap();
+            if store.linked.iter().any(|d| d.id == peer.id && d.name != peer.name) {
+                store.link(&peer.id, &peer.name);
+                store.save(&self.dir);
+            }
+        }
+        let changed = self.peers.lock().unwrap().insert(key, peer.clone()) != Some(peer);
+        if changed {
+            self.hooks.changed();
+        }
+    }
+
+    pub(crate) fn remove_peer(&self, key: &str) {
+        if self.peers.lock().unwrap().remove(key).is_some() {
+            self.hooks.changed();
+        }
+    }
+
+    fn peer(&self, id: &str) -> Option<Peer> {
+        self.peers.lock().unwrap().values().find(|p| p.id == id).cloned()
+    }
+
+    // ---- Outgoing ----
+
+    /// Connects to the device `id` over the best adapter and says hello.
+    async fn connect(&self, id: &str) -> Result<Tls, String> {
+        let peer = self.peer(id).ok_or("That device isn't online.")?;
+        let plan = net::dial_plan(&peer.addrs, &net::lan_addrs());
+        let mut last_error = String::from("No address to reach it on.");
+
+        for (ip, via) in plan {
+            let addr = SocketAddrV4::new(ip, peer.port);
+            let tcp = match net::connect(addr, via.as_ref(), CONNECT_TIMEOUT).await {
+                Ok(tcp) => tcp,
+                Err(e) => {
+                    log::debug!("devices: {addr} via {:?}: {e}", via.map(|v| v.name));
+                    last_error = format!("Couldn't reach it ({e}).");
+                    continue;
+                }
+            };
+            let tls = match timeout(STEP_TIMEOUT, self.connector.connect(wire::server_name(), tcp)).await {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => {
+                    last_error = format!("Secure connection failed ({e}).");
+                    continue;
+                }
+                Err(_) => {
+                    last_error = "Secure connection timed out.".into();
+                    continue;
+                }
+            };
+            if wire::peer_id(tls.get_ref().1.peer_certificates()).as_deref() != Some(id) {
+                last_error = "Another device answered at its address.".into();
+                continue;
+            }
+            let mut tls = Tls::from(tls);
+            send(&mut tls, &Msg::Hello { v: wire::VERSION, name: self.name() })
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(tls);
+        }
+        Err(last_error)
+    }
+
+    /// Sends `url` to the linked device `id`, whose picker then opens.
+    pub async fn send_link(&self, id: &str, url: &str) -> Result<(), String> {
+        if !is_web_url(url) {
+            return Err("Only web links can be sent.".into());
+        }
+        if !self.store.lock().unwrap().is_linked(id) {
+            return Err("That device isn't linked.".into());
+        }
+        let mut tls = self.connect(id).await?;
+        send(&mut tls, &Msg::OpenLink { url: url.to_string() })
+            .await
+            .map_err(|e| e.to_string())?;
+        answer(&mut tls).await
+    }
+
+    /// Asks the device `id` to link. It shows a code, which goes to `finish_link`.
+    pub async fn start_link(&self, id: &str) -> Result<(), String> {
+        let peer = self.peer(id).ok_or("That device isn't online.")?;
+        let mut outgoing = self.outgoing.lock().await;
+        *outgoing = None;
+        let mut tls = self.connect(id).await?;
+        send(&mut tls, &Msg::PairStart).await.map_err(|e| e.to_string())?;
+        match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
+            Ok(Ok(Msg::PairCodeShown)) => {
+                *outgoing = Some(Outgoing {
+                    peer_id: peer.id,
+                    peer_name: peer.name,
+                    stream: tls,
+                });
+                Ok(())
+            }
+            Ok(Ok(Msg::Error { message })) => Err(message),
+            Ok(Ok(_)) => Err("Unexpected answer.".into()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("No answer.".into()),
+        }
+    }
+
+    /// Links with the device from `start_link` using the code it showed.
+    pub async fn finish_link(&self, code: &str) -> Result<(), String> {
+        let mut out = self
+            .outgoing
+            .lock()
+            .await
+            .take()
+            .ok_or("Start linking again.")?;
+        timeout(
+            STEP_TIMEOUT,
+            pairing::initiate(&mut out.stream, code, &self.me.id, &out.peer_id),
+        )
+        .await
+        .map_err(|_| "No answer.".to_string())?
+        .map_err(|e| format!("{e} Start linking again."))?;
+
+        let mut store = self.store.lock().unwrap();
+        store.link(&out.peer_id, &out.peer_name);
+        store.save(&self.dir);
+        drop(store);
+        self.hooks.changed();
+        Ok(())
+    }
+
+    pub async fn cancel_link(&self) {
+        *self.outgoing.lock().await = None;
+    }
+
+    /// Forgets the device `id` and tells it, if it's online.
+    pub async fn unlink(&self, id: &str) {
+        {
+            let mut store = self.store.lock().unwrap();
+            store.unlink(id);
+            store.save(&self.dir);
+        }
+        self.hooks.changed();
+        if let Ok(mut tls) = self.connect(id).await {
+            if send(&mut tls, &Msg::Unlink).await.is_ok() {
+                answer(&mut tls).await.ok();
+            }
+        }
+    }
+
+    // ---- Incoming ----
+
+    async fn serve(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            let Ok((tcp, from)) = listener.accept().await else {
+                continue;
+            };
+            let service = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = service.handle(tcp).await {
+                    log::debug!("devices: connection from {from}: {e}");
+                }
+            });
+        }
+    }
+
+    fn accepts(&self, local: SocketAddr) -> bool {
+        (self.allow_loopback && local.ip().is_loopback()) || net::accepts_local(local.ip(), &net::lan_addrs())
+    }
+
+    async fn handle(&self, tcp: TcpStream) -> io::Result<()> {
+        if !self.accepts(tcp.local_addr()?) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not on a local-network adapter"));
+        }
+        let tls = timeout(STEP_TIMEOUT, self.acceptor.accept(tcp)).await??;
+        let peer_id = wire::peer_id(tls.get_ref().1.peer_certificates())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no certificate"))?;
+        let mut tls = Tls::from(tls);
+
+        let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
+            Msg::Hello { v, name } if v == wire::VERSION => name,
+            Msg::Hello { .. } => {
+                return reply_error(&mut tls, "Update LinkLane on both devices to the same version.").await;
+            }
+            _ => return reply_error(&mut tls, "Unexpected message.").await,
+        };
+        let linked = self.store.lock().unwrap().is_linked(&peer_id);
+
+        match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
+            Msg::OpenLink { url } => {
+                if !linked {
+                    return reply_error(&mut tls, "This device isn't linked with it.").await;
+                }
+                if !is_web_url(&url) {
+                    return reply_error(&mut tls, "Only web links can be opened.").await;
+                }
+                self.hooks.open_link(&url);
+                send(&mut tls, &Msg::Ok).await
+            }
+            Msg::Unlink => {
+                if linked {
+                    let mut store = self.store.lock().unwrap();
+                    store.unlink(&peer_id);
+                    store.save(&self.dir);
+                    drop(store);
+                    self.hooks.changed();
+                }
+                send(&mut tls, &Msg::Ok).await
+            }
+            Msg::PairStart => self.respond_link(tls, &peer_id, &name).await,
+            _ => reply_error(&mut tls, "Unexpected message.").await,
+        }
+    }
+
+    async fn respond_link(&self, mut tls: Tls, peer_id: &str, peer_name: &str) -> io::Result<()> {
+        let busy = std::mem::replace(&mut *self.showing_code.lock().unwrap(), true);
+        if busy {
+            return reply_error(&mut tls, "It is already linking with another device. Try again in a moment.").await;
+        }
+        let code = pairing::new_code();
+        self.hooks.show_code(peer_name, &code);
+
+        let result = async {
+            send(&mut tls, &Msg::PairCodeShown).await?;
+            timeout(CODE_TIMEOUT, pairing::respond(&mut tls, &code, &self.me.id, peer_id)).await?
+        }
+        .await;
+
+        *self.showing_code.lock().unwrap() = false;
+        self.hooks.code_done();
+        result?;
+
+        let mut store = self.store.lock().unwrap();
+        store.link(peer_id, peer_name);
+        store.save(&self.dir);
+        drop(store);
+        self.hooks.changed();
+        Ok(())
+    }
+}
+
+fn is_web_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .map(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
+async fn answer(tls: &mut Tls) -> Result<(), String> {
+    match timeout(STEP_TIMEOUT, recv(tls)).await {
+        Ok(Ok(Msg::Ok)) => Ok(()),
+        Ok(Ok(Msg::Error { message })) => Err(message),
+        Ok(Ok(_)) => Err("Unexpected answer.".into()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("No answer.".into()),
+    }
+}
+
+async fn reply_error(tls: &mut Tls, message: &str) -> io::Result<()> {
+    send(tls, &Msg::Error { message: message.into() }).await
+}
+
+#[cfg(test)]
+mod tests;
