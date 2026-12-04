@@ -24,7 +24,7 @@ function linkError(device: DeviceView, err: unknown): string {
     : message;
 }
 
-export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | null }) {
+export default function DevicesTab({ incomingCode, visible }: { incomingCode: LinkCode | null; visible: boolean }) {
   const { devices, problem } = useDevices();
   const [name, setName] = useState("");
   const [port, setPort] = useState("");
@@ -39,6 +39,11 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  // A confirm left open isn't still asked when the tab comes back.
+  useEffect(() => {
+    if (!visible) setConfirmUnlink(null);
+  }, [visible]);
 
   useEffect(() => {
     if (devices) setName(devices.name);

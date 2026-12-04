@@ -138,7 +138,7 @@ export default function PreferencesWindow() {
 
       <div className="flex-1 overflow-auto p-6">
         <div className={activeTab === "general" ? "block" : "hidden"}>
-          <GeneralTab />
+          <GeneralTab visible={activeTab === "general" && shown} />
         </div>
 
         {appsTabVisited && (
@@ -150,7 +150,7 @@ export default function PreferencesWindow() {
         )}
 
         <div className={activeTab === "devices" ? "block" : "hidden"}>
-          <DevicesTab incomingCode={incomingCode} />
+          <DevicesTab incomingCode={incomingCode} visible={devicesTabOpen} />
         </div>
 
         {aboutTabVisited && (

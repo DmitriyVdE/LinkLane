@@ -2,12 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { useState, useEffect } from "react";
 import { isMac } from "../../platform";
 
-export default function GeneralTab() {
+export default function GeneralTab({ visible }: { visible: boolean }) {
   const [isDefault, setIsDefault] = useState(false);
   const [appCount, setAppCount] = useState(0);
   // Asked inline: `window.confirm()` returns false without asking in macOS'
   // web view, so the reset would never run there.
   const [confirmReset, setConfirmReset] = useState(false);
+
+  // A confirm left open isn't still asked when the tab comes back.
+  useEffect(() => {
+    if (!visible) setConfirmReset(false);
+  }, [visible]);
 
   useEffect(() => {
     invoke<boolean>("is_default_browser").then(setIsDefault).catch(() => { });
