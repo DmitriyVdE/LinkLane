@@ -377,6 +377,9 @@ fn turns_network_errors_into_sentences() {
     assert!(friendly(&tls).starts_with("The secure connection failed."));
 }
 
+/// (From several addresses, as one may only hold a few; macOS has no
+/// 127.0.0.2 and up without setup.)
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn drops_connections_over_the_limit() {
     let (a, b) = (device("Mac").await, device("PC").await);
@@ -384,8 +387,11 @@ async fn drops_connections_over_the_limit() {
     link(&a, &b).await;
     // Idle connections that never start TLS.
     let mut idle = Vec::new();
-    for _ in 0..MAX_CONNECTIONS {
-        idle.push(TcpStream::connect((Ipv4Addr::LOCALHOST, b.port)).await.unwrap());
+    for i in 0..MAX_CONNECTIONS {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let from = 2 + (i / MAX_CONNECTIONS_PER_IP) as u8;
+        socket.bind(SocketAddr::from(([127, 0, 0, from], 0))).unwrap();
+        idle.push(socket.connect(SocketAddr::from(([127, 0, 0, 1], b.port))).await.unwrap());
     }
     assert!(eventually(|| b.service.handlers.available_permits() == 0).await);
     assert!(a.service.send_link(b.service.my_id(), "https://example.com").await.is_err());
@@ -614,6 +620,28 @@ async fn drops_connections_from_another_network() {
     *a.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 2], None, 8)]);
     assert!(a.service.send_link(b.service.my_id(), "https://example.com/2").await.is_err());
     assert_eq!(*b.hooks.opened.lock().unwrap(), ["https://example.com/1"]);
+}
+
+#[tokio::test]
+async fn one_address_cant_take_every_connection() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    // Connections that never say anything hold their slots.
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS_PER_IP {
+        held.push(TcpStream::connect((Ipv4Addr::LOCALHOST, b.port)).await.unwrap());
+    }
+    // The next one from that address is dropped at once.
+    let mut extra = TcpStream::connect((Ipv4Addr::LOCALHOST, b.port)).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = timeout(Duration::from_secs(2), tokio::io::AsyncReadExt::read(&mut extra, &mut byte)).await;
+    assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{read:?}");
+    assert!(a.service.send_link(b.service.my_id(), "https://example.com").await.is_err());
+    // Once they go, there is room again.
+    drop(held);
+    assert!(eventually(|| b.service.per_ip.lock().unwrap().is_empty()).await);
+    a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap();
 }
 
 #[tokio::test]

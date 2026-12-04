@@ -42,6 +42,13 @@ const MAX_WRONG_CODES: u32 = 3;
 /// Connections handled at once; more are dropped. Linking holds one for up
 /// to `CODE_TIMEOUT`, a link a fraction of a second.
 const MAX_CONNECTIONS: usize = 16;
+/// Connections handled at once from one address, so one computer can't
+/// take all of them.
+const MAX_CONNECTIONS_PER_IP: usize = 4;
+/// How long a connection may take to say what it wants (TLS, hello and the
+/// first message, which come at once from a real device), so one that
+/// doesn't is let go soon.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest any one incoming connection may take.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(150);
 /// How often the listeners check whether the network changed.
@@ -219,6 +226,8 @@ pub struct Service {
     listen_problem: Mutex<Option<String>>,
     /// Limits the connections handled at once.
     handlers: Arc<tokio::sync::Semaphore>,
+    /// Connections handled at once per address.
+    per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
     /// Wakes the listeners to check the addresses now (tests).
     recheck: Arc<tokio::sync::Notify>,
     /// Address checks done (tests).
@@ -260,6 +269,7 @@ impl Service {
             listening_port: Mutex::new(None),
             listen_problem: Mutex::new(None),
             handlers: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
             recheck: Arc::new(tokio::sync::Notify::new()),
             addr_checks: std::sync::atomic::AtomicUsize::new(0),
             test_addrs: Mutex::new(None),
@@ -962,12 +972,17 @@ impl Service {
             let Some(service) = service.upgrade() else {
                 return;
             };
+            let Some(ip_slot) = IpSlot::take(&service.per_ip, from.ip()) else {
+                log::debug!("devices: too many connections from {}, dropping one", from.ip());
+                continue;
+            };
             let Ok(permit) = service.handlers.clone().try_acquire_owned() else {
                 log::debug!("devices: too many connections, dropping the one from {from}");
                 continue;
             };
             tokio::spawn(async move {
                 let _permit = permit;
+                let _ip_slot = ip_slot;
                 match timeout(CONNECTION_TIMEOUT, service.handle(tcp)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => log::debug!("devices: connection from {from}: {e}"),
@@ -1003,7 +1018,8 @@ impl Service {
         if !self.accepts(tcp.local_addr()?, tcp.peer_addr()?) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not from the local network"));
         }
-        let tls = timeout(STEP_TIMEOUT, self.acceptor.accept(tcp)).await??;
+        let opening = tokio::time::Instant::now() + OPENING_TIMEOUT;
+        let tls = tokio::time::timeout_at(opening, self.acceptor.accept(tcp)).await??;
         let peer_id = wire::peer_id(tls.get_ref().1.peer_certificates())
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no certificate"))?;
         let mut tls = Tls::from(tls);
@@ -1011,7 +1027,7 @@ impl Service {
         // Both sides say hello, so each learns the other's name over the
         // authenticated connection.
         send(&mut tls, &Msg::Hello { v: wire::VERSION, name: self.name() }).await?;
-        let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
+        let name = match tokio::time::timeout_at(opening, recv(&mut tls)).await?? {
             Msg::Hello { v, name } if v == wire::VERSION => peer_name(&name),
             Msg::Hello { .. } => return reply_error(&mut tls, OTHER_VERSION).await,
             _ => return reply_error(&mut tls, "Unexpected message.").await,
@@ -1021,7 +1037,7 @@ impl Service {
             self.update_linked_name(&peer_id, &name);
         }
 
-        match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
+        match tokio::time::timeout_at(opening, recv(&mut tls)).await?? {
             Msg::OpenLink { url } => {
                 if !linked {
                     return send(&mut tls, &Msg::NotLinked).await;
@@ -1231,6 +1247,37 @@ fn addr_key(addr: &net::LanAddr) -> AddrKey {
 
 fn bound_port(bound: &[(net::LanAddr, TcpListener)]) -> Option<u16> {
     bound.first().and_then(|(_, l)| l.local_addr().ok()).map(|a| a.port())
+}
+
+/// One of the connections from an address (`MAX_CONNECTIONS_PER_IP`);
+/// given back when dropped.
+struct IpSlot {
+    counts: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
+
+impl IpSlot {
+    fn take(counts: &Arc<Mutex<HashMap<std::net::IpAddr, usize>>>, ip: std::net::IpAddr) -> Option<IpSlot> {
+        let mut map = counts.lock().unwrap();
+        let count = map.entry(ip).or_insert(0);
+        if *count >= MAX_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(IpSlot { counts: counts.clone(), ip })
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// One run's listener tasks by address; dropping it stops them (not the
