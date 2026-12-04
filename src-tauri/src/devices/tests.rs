@@ -343,6 +343,13 @@ async fn an_address_that_fails_leaves_the_others_listening() {
     d.service.set_port(Some(port)).unwrap();
     assert!(eventually(|| listening() == Some(port)).await);
     assert!(accepts_on([127, 0, 0, 1], port));
+    // Tried again at every check, but logged once.
+    let warnings = || d.service.bind_warnings.load(std::sync::atomic::Ordering::SeqCst);
+    let logged = warnings();
+    check_addrs(&d).await;
+    check_addrs(&d).await;
+    assert_eq!(warnings(), logged);
+    assert!(logged >= 1);
 }
 
 /// An address whose port is taken stays on the chosen port (the others

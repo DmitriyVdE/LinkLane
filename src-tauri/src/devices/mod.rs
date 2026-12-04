@@ -246,6 +246,10 @@ pub struct Service {
     recheck: Arc<tokio::sync::Notify>,
     /// Address checks done (tests).
     addr_checks: std::sync::atomic::AtomicUsize,
+    /// Addresses that failed to bind, so each is logged once.
+    failing_addrs: Mutex<std::collections::HashSet<AddrKey>>,
+    /// Bind failures logged (tests).
+    bind_warnings: std::sync::atomic::AtomicUsize,
     /// Tests: the addresses to listen on instead of 127.0.0.1.
     test_addrs: Mutex<Option<Vec<net::LanAddr>>>,
     /// Tests: listen on 127.0.0.1 and stay off mDNS.
@@ -289,6 +293,8 @@ impl Service {
             per_ip: Arc::new(Mutex::new(HashMap::new())),
             recheck: Arc::new(tokio::sync::Notify::new()),
             addr_checks: std::sync::atomic::AtomicUsize::new(0),
+            failing_addrs: Mutex::new(std::collections::HashSet::new()),
+            bind_warnings: std::sync::atomic::AtomicUsize::new(0),
             test_addrs: Mutex::new(None),
             testing,
             allow_loopback: std::sync::atomic::AtomicBool::new(testing),
@@ -512,6 +518,8 @@ impl Service {
         if let Some(old) = self.listener.lock().unwrap().take() {
             old.abort();
         }
+        // A new run (another port, say) logs its failures again.
+        self.failing_addrs.lock().unwrap().clear();
         let task = tauri::async_runtime::spawn(Self::run_listeners(Arc::downgrade(self), *run));
         *self.listener.lock().unwrap() = Some(task);
     }
@@ -620,7 +628,7 @@ impl Service {
         first: bool,
     ) -> (Option<u16>, Vec<(net::LanAddr, TcpListener)>) {
         if let Some(port) = port {
-            let (bound, _) = Self::bind_on(addrs, port);
+            let (bound, _) = self.bind_on(addrs, port);
             return (Some(port), bound);
         }
         let mut wanted = self.port();
@@ -629,7 +637,7 @@ impl Service {
             wanted = 0;
         }
         for attempt in 0.. {
-            let (bound, in_use) = Self::bind_on(addrs, wanted);
+            let (bound, in_use) = self.bind_on(addrs, wanted);
             if let Some(port) = bound_port(&bound) {
                 return (Some(port), bound);
             }
@@ -642,14 +650,15 @@ impl Service {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         log::warn!("devices: port {wanted} is taken, using a free one");
-        let (bound, _) = Self::bind_on(addrs, 0);
+        let (bound, _) = self.bind_on(addrs, 0);
         (bound_port(&bound), bound)
     }
 
     /// Binds each address on `port` (0: the first that binds picks a free
     /// port for the rest). Also tells whether one failed because the port
     /// is taken.
-    fn bind_on(addrs: &[net::LanAddr], mut port: u16) -> (Vec<(net::LanAddr, TcpListener)>, bool) {
+    /// A failing address is logged once, not at every check.
+    fn bind_on(&self, addrs: &[net::LanAddr], mut port: u16) -> (Vec<(net::LanAddr, TcpListener)>, bool) {
         let mut bound = Vec::new();
         let mut in_use = false;
         for addr in addrs {
@@ -658,11 +667,15 @@ impl Service {
                     if port == 0 {
                         port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
                     }
+                    self.failing_addrs.lock().unwrap().remove(&addr_key(addr));
                     bound.push((addr.clone(), listener));
                 }
                 Err(e) => {
                     in_use |= e.kind() == io::ErrorKind::AddrInUse;
-                    log::warn!("devices: can't listen on {}:{port}: {e}", addr.ip);
+                    if self.failing_addrs.lock().unwrap().insert(addr_key(addr)) {
+                        log::warn!("devices: can't listen on {}:{port}: {e}", addr.ip);
+                        self.bind_warnings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             }
         }
