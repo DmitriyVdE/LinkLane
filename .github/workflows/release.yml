@@ -136,7 +136,7 @@ jobs:
           args: ${{ matrix.args }}
           tagName: ${{ steps.meta.outputs.tag }}
           releaseName: "LinkLane v${{ steps.meta.outputs.version }}"
-          releaseBody: "Download the `.dmg` below, or install with `brew install --cask estruyf/tap/linklane`. See the [changelog](https://github.com/estruyf/LinkLane/blob/main/CHANGELOG.md) for what changed."
+          releaseBody: "macOS: download the `.dmg` below, or install with `brew install --cask estruyf/tap/linklane`. Windows: download and run `LinkLane_${{ steps.meta.outputs.version }}_x64-setup.exe` (not code-signed yet, so SmartScreen may warn). See the [changelog](https://github.com/estruyf/LinkLane/blob/main/CHANGELOG.md) for what changed."
           releaseDraft: false
           includeUpdaterJson: true
           prerelease: ${{ steps.meta.outputs.prerelease }}

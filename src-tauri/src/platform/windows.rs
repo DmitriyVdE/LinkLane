@@ -375,13 +375,13 @@ mod icon {
 
         let mut pixels = color?;
         // BGRA to RGBA.
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         // Old icons have no alpha channel; their mask says what is see-through
         // (white in the mask means transparent).
-        if pixels.chunks_exact(4).all(|px| px[3] == 0) {
-            for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+        if pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+            for (i, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let transparent = mask.as_ref().map(|m| m[i * 4] != 0).unwrap_or(false);
                 px[3] = if transparent { 0 } else { 255 };
             }
