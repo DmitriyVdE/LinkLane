@@ -174,15 +174,22 @@ pub fn dial_plan(peer: &[SocketAddrV4], lan: &[LanAddr]) -> Vec<(SocketAddrV4, O
     plan
 }
 
-/// Whether a connection that came in on `local` (our side of it) arrived over
-/// a local-network adapter. Connections over a VPN tunnel are dropped.
-pub fn accepts_local(local: IpAddr, lan: &[LanAddr]) -> bool {
-    match local {
-        IpAddr::V4(ip) => lan.iter().any(|l| l.ip == ip),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .is_some_and(|ip| lan.iter().any(|l| l.ip == ip)),
+fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
     }
+}
+
+/// Whether a connection from `remote` that came in on `local` (our side of
+/// it) arrived over a local-network adapter, from that adapter's subnet.
+/// Connections over a VPN tunnel, or routed in from elsewhere, are dropped.
+pub fn accepts(local: IpAddr, remote: IpAddr, lan: &[LanAddr]) -> bool {
+    let (Some(local), Some(remote)) = (v4(local), v4(remote)) else {
+        return false;
+    };
+    lan.iter()
+        .any(|l| l.ip == local && same_subnet(remote, l.ip, l.netmask))
 }
 
 /// Listens on `lan`'s address only. On macOS the socket is also bound to the
@@ -301,11 +308,21 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_connections_on_a_lan_address() {
-        let lans = [lan("en0", [192, 168, 1, 20], [255, 255, 255, 0])];
-        assert!(accepts_local([192, 168, 1, 20].into(), &lans));
-        assert!(!accepts_local([10, 5, 0, 2].into(), &lans)); // a VPN tunnel
-        let mapped: IpAddr = Ipv4Addr::new(192, 168, 1, 20).to_ipv6_mapped().into();
-        assert!(accepts_local(mapped, &lans));
+    fn accepts_only_connections_from_the_local_network() {
+        let lans = [
+            lan("en0", [192, 168, 1, 20], [255, 255, 255, 0]),
+            lan("en7", [10, 0, 0, 5], [255, 255, 0, 0]),
+        ];
+        let from = |ip: [u8; 4]| IpAddr::from(ip);
+        assert!(accepts(from([192, 168, 1, 20]), from([192, 168, 1, 30]), &lans));
+        assert!(!accepts(from([10, 5, 0, 2]), from([10, 5, 0, 1]), &lans)); // a VPN tunnel
+        // On the Wi-Fi address, but from elsewhere (over a tunnel, or from
+        // the Ethernet network).
+        assert!(!accepts(from([192, 168, 1, 20]), from([172, 16, 0, 9]), &lans));
+        assert!(!accepts(from([192, 168, 1, 20]), from([10, 0, 3, 4]), &lans));
+        assert!(accepts(from([10, 0, 0, 5]), from([10, 0, 3, 4]), &lans));
+        let mapped = |ip: [u8; 4]| IpAddr::from(Ipv4Addr::from(ip).to_ipv6_mapped());
+        assert!(accepts(mapped([192, 168, 1, 20]), mapped([192, 168, 1, 30]), &lans));
+        assert!(!accepts(mapped([192, 168, 1, 20]), mapped([172, 16, 0, 9]), &lans));
     }
 }

@@ -207,8 +207,9 @@ async fn listens_on_the_chosen_port_or_a_free_one() {
     assert!(d.service.set_port(Some(80)).is_err());
 }
 
-fn loopback(ip: [u8; 4], index: Option<u32>) -> net::LanAddr {
-    net::LanAddr { name: "lo".into(), ip: ip.into(), netmask: [255, 0, 0, 0].into(), index }
+fn loopback(ip: [u8; 4], index: Option<u32>, prefix: u32) -> net::LanAddr {
+    let netmask = Ipv4Addr::from(u32::MAX.checked_shl(32 - prefix).unwrap_or(0));
+    net::LanAddr { name: "lo".into(), ip: ip.into(), netmask, index }
 }
 
 /// Lets the listeners look at the addresses now, and waits until they did.
@@ -234,7 +235,7 @@ async fn keeps_its_port_when_the_network_changes() {
     // The same address on another adapter: the old listener is closed
     // before the new one binds the port.
     for index in [1, 2] {
-        *d.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 1], Some(index))]);
+        *d.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 1], Some(index), 8)]);
         check_addrs(&d).await;
         assert_eq!(listening(), Some(port));
         assert!(accepts_on([127, 0, 0, 1], port));
@@ -247,7 +248,7 @@ async fn an_address_that_fails_leaves_the_others_listening() {
     let listening = || *d.service.listening_port.lock().unwrap();
     // 192.0.2.1 isn't on this computer, so it can't be bound.
     *d.service.test_addrs.lock().unwrap() =
-        Some(vec![loopback([192, 0, 2, 1], None), loopback([127, 0, 0, 1], None)]);
+        Some(vec![loopback([192, 0, 2, 1], None, 8), loopback([127, 0, 0, 1], None, 8)]);
     let port = closed_port();
     d.service.set_port(Some(port)).unwrap();
     assert!(eventually(|| listening() == Some(port)).await);
@@ -267,7 +268,7 @@ async fn tries_a_taken_address_again() {
     let blocker = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     blocker.bind(&SocketAddr::from(([127, 0, 0, 2], port)).into()).unwrap();
     *d.service.test_addrs.lock().unwrap() =
-        Some(vec![loopback([127, 0, 0, 1], None), loopback([127, 0, 0, 2], None)]);
+        Some(vec![loopback([127, 0, 0, 1], None, 8), loopback([127, 0, 0, 2], None, 8)]);
     d.service.set_port(Some(port)).unwrap();
     assert!(eventually(|| listening() == Some(port)).await);
     assert!(!accepts_on([127, 0, 0, 2], port));
@@ -595,6 +596,24 @@ async fn drops_connections_that_dont_come_from_the_local_network() {
     let c = device("Other").await;
     introduce(&c, &b);
     assert!(c.service.start_link(b.service.my_id()).await.is_err());
+}
+
+/// A connection that comes in on a local-network address but from another
+/// network (over a tunnel, say) is dropped. (macOS has no 127.0.0.2.)
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn drops_connections_from_another_network() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    // B's local network is only 127.0.0.1 itself.
+    b.service.allow_loopback.store(false, std::sync::atomic::Ordering::Relaxed);
+    *b.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 1], None, 32)]);
+    a.service.send_link(b.service.my_id(), "https://example.com/1").await.unwrap();
+    // A sends from 127.0.0.2: to B's address, but from another network.
+    *a.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 2], None, 8)]);
+    assert!(a.service.send_link(b.service.my_id(), "https://example.com/2").await.is_err());
+    assert_eq!(*b.hooks.opened.lock().unwrap(), ["https://example.com/1"]);
 }
 
 #[tokio::test]
