@@ -136,7 +136,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
             {incomingCode.code.slice(0, 3)} {incomingCode.code.slice(3)}
           </p>
           <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-            Didn't ask for this? Click Cancel. The code stops working after 2 minutes.
+            Didn't ask for this? Click Cancel, which also turns Allow linking off. The code stops working after 2 minutes.
           </p>
         </div>
       )}
@@ -196,7 +196,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
           </p>
           {devices.linking_locked && (
             <p className="mt-1 text-xs text-red-600 dark:text-red-400">
-              Turned off after 3 wrong codes. Turn it on again to let a computer try again.
+              Turned off after 3 failed tries. Turn it on again to let a computer try again.
             </p>
           )}
         </div>

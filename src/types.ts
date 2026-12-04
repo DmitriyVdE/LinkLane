@@ -38,7 +38,7 @@ export interface DevicesView {
   listen_problem: string | null;
   /** Other computers may ask to link (on for 2 minutes). */
   allow_linking: boolean;
-  /** "Allow linking" turned off after 3 wrong codes. */
+  /** "Allow linking" turned off after 3 failed tries. */
   linking_locked: boolean;
   linked: DeviceView[];
   /** Found on the network, not linked yet. */

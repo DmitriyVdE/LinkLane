@@ -7,6 +7,10 @@ struct TestHooks {
     opened: Mutex<Vec<String>>,
     code: Mutex<Option<String>>,
     changes: std::sync::atomic::AtomicUsize,
+    /// The service, to look at it when a hook is called.
+    service: Mutex<std::sync::Weak<Service>>,
+    /// (failed tries, locked, a request still open) whenever a code is done.
+    at_code_done: Mutex<Vec<(u32, bool, bool)>>,
 }
 
 impl Hooks for TestHooks {
@@ -16,7 +20,13 @@ impl Hooks for TestHooks {
     fn show_code(&self, _from: &str, code: &str) {
         *self.code.lock().unwrap() = Some(code.to_string());
     }
-    fn code_done(&self) {}
+    fn code_done(&self) {
+        if let Some(service) = self.service.lock().unwrap().upgrade() {
+            let window = service.link_window.lock().unwrap();
+            let seen = (window.failed, window.locked, window.incoming.is_some());
+            self.at_code_done.lock().unwrap().push(seen);
+        }
+    }
     fn changed(&self) {
         self.changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -39,6 +49,7 @@ async fn device(name: &str) -> Device {
     let dir = std::env::temp_dir().join(format!("linklane-dev-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
     let hooks = Arc::new(TestHooks::default());
     let service = Service::build(dir.clone(), hooks.clone(), true).unwrap();
+    *hooks.service.lock().unwrap() = Arc::downgrade(&service);
     service.set_name(name).unwrap();
     service.store.lock().unwrap().port = Some(0); // any free port
     // With the Devices tab open it listens (on 127.0.0.1 in tests).
@@ -108,7 +119,7 @@ async fn a_wrong_code_links_nothing() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(b.service.view().linked.is_empty());
     // The shown code is gone, so another try can start.
-    assert!(b.service.incoming.lock().unwrap().is_none());
+    assert!(!showing_code(&b));
 }
 
 #[tokio::test]
@@ -325,10 +336,19 @@ async fn try_wrong_code(a: &Device, b: &Device) {
     a.service.start_link(b.service.my_id()).await.unwrap();
     let code = b.hooks.code.lock().unwrap().clone().unwrap();
     let wrong = if code == "000000" { "111111" } else { "000000" };
+    let before = failed_tries(b);
     let err = a.service.finish_link(wrong).await.unwrap_err();
     assert!(err.contains("didn't match"), "{err}");
-    // b has counted it once its side of the connection ended.
-    assert!(eventually(|| b.service.incoming.lock().unwrap().is_none()).await);
+    // b counts it once its side of the connection ended.
+    assert!(eventually(|| failed_tries(b) == before + 1).await);
+}
+
+fn failed_tries(d: &Device) -> u32 {
+    d.service.link_window.lock().unwrap().failed
+}
+
+fn showing_code(d: &Device) -> bool {
+    d.service.link_window.lock().unwrap().incoming.is_some()
 }
 
 #[tokio::test]
@@ -399,12 +419,14 @@ async fn the_asked_device_can_cancel() {
     b.service.allow_linking(true).unwrap();
     a.service.start_link(b.service.my_id()).await.unwrap();
     b.service.cancel_incoming();
-    assert!(eventually(|| b.service.incoming.lock().unwrap().is_none()).await);
+    assert!(eventually(|| !showing_code(&b)).await);
     let err = a.service.finish_link("123456").await.unwrap_err();
     assert!(err.contains("stopped linking"), "{err}");
-    // Not a wrong code, and b can still be asked.
-    assert!(b.service.view().allow_linking);
-    link(&a, &b).await;
+    // "I didn't ask for this": linking turns off, and it isn't a failed try.
+    assert!(!b.service.view().allow_linking);
+    assert_eq!(failed_tries(&b), 0);
+    let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
+    assert!(err.contains("isn't accepting links"), "{err}");
 }
 
 #[tokio::test]
@@ -501,4 +523,33 @@ async fn drops_connections_that_dont_come_from_the_local_network() {
     let c = device("Other").await;
     introduce(&c, &b);
     assert!(c.service.start_link(b.service.my_id()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_request_given_up_counts_as_a_try() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    b.service.allow_linking(true).unwrap();
+    for i in 1..=MAX_WRONG_CODES {
+        // Asks, sees the code would be needed, and goes away.
+        a.service.start_link(b.service.my_id()).await.unwrap();
+        a.service.cancel_link();
+        assert!(eventually(|| failed_tries(&b) == i).await);
+    }
+    assert!(b.service.view().linking_locked);
+}
+
+#[tokio::test]
+async fn the_lockout_is_decided_before_the_next_request() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    b.service.allow_linking(true).unwrap();
+    b.service.link_window.lock().unwrap().failed = MAX_WRONG_CODES - 1;
+    try_wrong_code(&a, &b).await;
+    // When the code went away, the try was already counted and linking
+    // locked: no request could get in between.
+    assert_eq!(*b.hooks.at_code_done.lock().unwrap(), [(MAX_WRONG_CODES, true, false)]);
+    assert!(b.service.view().linking_locked);
+    let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
+    assert!(err.contains("isn't accepting links"), "{err}");
 }

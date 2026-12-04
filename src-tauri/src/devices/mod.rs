@@ -99,7 +99,7 @@ pub struct DevicesView {
     pub listen_problem: Option<String>,
     /// Other devices may ask to link (turned on in the Devices tab).
     pub allow_linking: bool,
-    /// "Allow linking" turned off after too many wrong codes.
+    /// "Allow linking" turned off after too many failed tries.
     pub linking_locked: bool,
     pub linked: Vec<DeviceView>,
     pub nearby: Vec<DeviceView>,
@@ -115,20 +115,78 @@ struct Outgoing {
 }
 
 /// Whether other devices may ask to link, from the Devices tab.
+/// Whether other devices may ask to link, and the request being answered.
+/// One lock for all of it, so whether a request is accepted, the count of
+/// failed tries and the lockout are decided together.
 #[derive(Default)]
 struct LinkWindow {
     /// Open until then. `None`: closed.
     until: Option<Instant>,
-    wrong_codes: u32,
+    /// Requests that ended without a link (wrong code, or given up).
+    failed: u32,
     /// Closed after `MAX_WRONG_CODES`; the user has to open it again.
     locked: bool,
     /// Tells a timer whether the window it would close is still this one.
     generation: u64,
+    /// The code this device shows for another device, if any.
+    incoming: Option<Incoming>,
+}
+
+impl LinkWindow {
+    fn is_open(&self) -> bool {
+        !self.locked && self.until.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn close(&mut self) {
+        self.until = None;
+        self.generation += 1;
+        if let Some(incoming) = &self.incoming {
+            incoming.cancel.notify_one();
+        }
+    }
 }
 
 /// A code this device shows for another device.
 struct Incoming {
     cancel: Arc<tokio::sync::Notify>,
+}
+
+/// How a request to link ended, for `IncomingGuard`.
+#[derive(PartialEq)]
+enum Outcome {
+    /// Ended without a link: a wrong code, or the other side gave up or
+    /// went away. Counts toward the lockout.
+    Failed,
+    /// Stopped on this side (Cancel, the tab closed).
+    Stopped,
+    Linked,
+}
+
+/// Holds the request being answered. When it ends, in any way (also when
+/// the connection's time runs out), it counts a failed try and clears the
+/// request under the window's lock, and tells the tab.
+struct IncomingGuard<'a> {
+    service: &'a Service,
+    outcome: Outcome,
+}
+
+impl Drop for IncomingGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut window = self.service.link_window.lock().unwrap();
+            if self.outcome == Outcome::Failed {
+                window.failed += 1;
+                if window.failed >= MAX_WRONG_CODES {
+                    log::warn!("devices: {MAX_WRONG_CODES} failed tries, no more linking until it is allowed again");
+                    window.locked = true;
+                    window.close();
+                }
+            }
+            window.incoming = None;
+        }
+        self.service.hooks.code_done();
+        self.service.hooks.changed();
+    }
 }
 
 pub struct Service {
@@ -147,7 +205,6 @@ pub struct Service {
     link_window: Mutex<LinkWindow>,
     /// How long "Allow linking" stays on (shorter in tests).
     link_window_length: Mutex<Duration>,
-    incoming: Mutex<Option<Incoming>>,
     outgoing: Mutex<Option<Outgoing>>,
     /// Bumped by every start and cancel of an outgoing link, so a start
     /// that was cancelled while it waited for the other device ends there.
@@ -189,7 +246,6 @@ impl Service {
             tab_open: Mutex::new(false),
             link_window: Mutex::new(LinkWindow::default()),
             link_window_length: Mutex::new(LINK_WINDOW),
-            incoming: Mutex::new(None),
             outgoing: Mutex::new(None),
             outgoing_generation: Mutex::new(0),
             discovery: Mutex::new(None),
@@ -254,7 +310,7 @@ impl Service {
     pub fn set_devices_tab(self: &Arc<Self>, open: bool) {
         *self.tab_open.lock().unwrap() = open;
         if !open {
-            self.close_link_window(false);
+            self.close_link_window();
         }
         self.update_running();
         self.hooks.changed();
@@ -264,7 +320,7 @@ impl Service {
     /// Devices tab is open) or off.
     pub fn allow_linking(self: &Arc<Self>, on: bool) -> Result<(), String> {
         if !on {
-            self.close_link_window(false);
+            self.close_link_window();
             self.hooks.changed();
             return Ok(());
         }
@@ -276,7 +332,7 @@ impl Service {
             let mut window = self.link_window.lock().unwrap();
             window.generation += 1;
             window.until = Some(Instant::now() + length);
-            window.wrong_codes = 0;
+            window.failed = 0;
             window.locked = false;
             window.generation
         };
@@ -305,26 +361,19 @@ impl Service {
 
     /// Whether another device may ask to link right now.
     fn accepting_links(&self) -> bool {
-        self.link_window.lock().unwrap().until.is_some_and(|until| Instant::now() < until)
+        self.link_window.lock().unwrap().is_open()
     }
 
-    /// Turns "Allow linking" off and drops a code being shown. `locked`:
-    /// because of wrong codes.
-    fn close_link_window(&self, locked: bool) {
-        {
-            let mut window = self.link_window.lock().unwrap();
-            window.until = None;
-            window.generation += 1;
-            window.locked |= locked;
-        }
-        self.cancel_incoming();
+    /// Turns "Allow linking" off and drops a code being shown.
+    fn close_link_window(&self) {
+        self.link_window.lock().unwrap().close();
     }
 
-    /// Stops showing the code for another device; it gets told.
+    /// Cancel on a shown code: "I didn't ask for this". Drops the code (the
+    /// other device is told) and turns "Allow linking" off.
     pub fn cancel_incoming(&self) {
-        if let Some(incoming) = self.incoming.lock().unwrap().as_ref() {
-            incoming.cancel.notify_one();
-        }
+        self.close_link_window();
+        self.hooks.changed();
     }
 
     /// The port chosen in Preferences, or the default.
@@ -922,28 +971,30 @@ impl Service {
     }
 
     /// Another device asks to link: only while "Allow linking" is on, one
-    /// at a time, and the window closes after `MAX_WRONG_CODES` wrong codes,
+    /// at a time, and the window closes after `MAX_WRONG_CODES` failed tries,
     /// so the 6-digit code can't be guessed by trying.
     async fn respond_link(self: &Arc<Self>, mut tls: Tls, peer_id: &str, peer_name: &str) -> io::Result<()> {
-        if !self.accepting_links() {
-            let refusal = format!(
-                "{} isn't accepting links: open Devices on it and turn on Allow linking.",
-                self.name()
-            );
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        // Checked and taken under one lock, so a window that closes meanwhile
+        // can't leave a code showing.
+        let refusal = {
+            let mut window = self.link_window.lock().unwrap();
+            if !window.is_open() {
+                Some(format!(
+                    "{} isn't accepting links: open Devices on it and turn on Allow linking.",
+                    self.name()
+                ))
+            } else if window.incoming.is_some() {
+                Some("It is already linking with another device. Try again in a moment.".to_string())
+            } else {
+                window.incoming = Some(Incoming { cancel: cancel.clone() });
+                None
+            }
+        };
+        if let Some(refusal) = refusal {
             return reply_error(&mut tls, &refusal).await;
         }
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        let busy = {
-            let mut incoming = self.incoming.lock().unwrap();
-            let busy = incoming.is_some();
-            if !busy {
-                *incoming = Some(Incoming { cancel: cancel.clone() });
-            }
-            busy
-        };
-        if busy {
-            return reply_error(&mut tls, "It is already linking with another device. Try again in a moment.").await;
-        }
+        let mut guard = IncomingGuard { service: self, outcome: Outcome::Failed };
         let code = pairing::new_code();
         self.hooks.show_code(peer_name, &code);
 
@@ -956,43 +1007,31 @@ impl Service {
         }
         .await;
 
-        *self.incoming.lock().unwrap() = None;
-        self.hooks.code_done();
-        match &result {
-            Err(e) if pairing::is_wrong_code(e) => self.wrong_code(),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                let message = format!("{} stopped linking. Start linking again.", self.name());
-                reply_error(&mut tls, &message).await.ok();
-                linger(&mut tls).await;
-            }
-            _ => {}
+        let stopped = matches!(&result, Err(e) if e.kind() == io::ErrorKind::Interrupted);
+        guard.outcome = match &result {
+            Ok(()) => Outcome::Linked,
+            Err(_) if stopped => Outcome::Stopped,
+            Err(_) => Outcome::Failed,
+        };
+        if result.is_ok() {
+            let mut store = self.store.lock().unwrap();
+            store.link(peer_id, peer_name);
+            self.save(&store).ok();
+            drop(store);
+            // One link per "Allow linking".
+            self.close_link_window();
+        }
+        // Counts the try and clears the code before the slow goodbye below.
+        drop(guard);
+        if stopped {
+            let message = format!("{} stopped linking. Start linking again.", self.name());
+            reply_error(&mut tls, &message).await.ok();
+            linger(&mut tls).await;
         }
         result?;
-
-        let mut store = self.store.lock().unwrap();
-        store.link(peer_id, peer_name);
-        self.save(&store).ok();
-        drop(store);
-        // One link per "Allow linking".
-        self.close_link_window(false);
         self.update_running();
         self.hooks.changed();
         Ok(())
-    }
-
-    /// Counts a wrong code; too many close the window until the user opens
-    /// it again.
-    fn wrong_code(&self) {
-        let locked = {
-            let mut window = self.link_window.lock().unwrap();
-            window.wrong_codes += 1;
-            window.wrong_codes >= MAX_WRONG_CODES
-        };
-        if locked {
-            log::warn!("devices: {MAX_WRONG_CODES} wrong codes, no more linking until it is allowed again");
-            self.close_link_window(true);
-        }
-        self.hooks.changed();
     }
 }
 

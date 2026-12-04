@@ -35,7 +35,7 @@ How it works:
 
 - LinkLane only uses the network for this while a computer is linked or the Devices tab is open. Otherwise it doesn't listen or announce itself.
 - Computers find each other with mDNS (Bonjour) on local-network adapters only, not over VPN tunnels. They listen on port 47821 by default; you can pick another one in the Devices tab (useful for a firewall rule).
-- Linked computers talk over TLS 1.3 with their own certificates and only accept each other's. The code is checked with SPAKE2, so it never goes over the network. After 3 wrong codes, Allow linking turns off until you turn it on again.
+- Linked computers talk over TLS 1.3 with their own certificates and only accept each other's. The code is checked with SPAKE2, so it never goes over the network. After 3 failed tries (a wrong code, or a request given up), Allow linking turns off until you turn it on again. Cancel on a request turns it off too.
 - Only `http` and `https` links are sent, up to 63 KB.
 
 If a computer doesn't show up:
