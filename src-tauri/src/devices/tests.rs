@@ -203,3 +203,12 @@ async fn says_when_a_link_is_too_long_to_send() {
     let err = a.service.send_link(b.service.my_id(), &url).await.unwrap_err();
     assert!(err.contains("too long"), "{err}");
 }
+
+#[tokio::test]
+async fn sends_and_opens_the_parsed_link() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    a.service.send_link(b.service.my_id(), " HTTPS://Example.COM/a b").await.unwrap();
+    assert_eq!(*b.hooks.opened.lock().unwrap(), ["https://example.com/a%20b"]);
+}

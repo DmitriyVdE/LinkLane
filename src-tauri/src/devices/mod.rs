@@ -349,18 +349,18 @@ impl Service {
 
     /// Sends `url` to the linked device `id`, whose picker then opens.
     pub async fn send_link(&self, id: &str, url: &str) -> Result<(), String> {
-        if !is_web_url(url) {
+        let Some(url) = web_url(url) else {
             return Err("Only web links can be sent.".into());
-        }
+        };
         // The message around the link takes a few dozen bytes more.
-        if url.len() > wire::MAX_LEN - 1024 {
+        if url.as_str().len() > wire::MAX_LEN - 1024 {
             return Err("This link is too long to send to another device (over 63 KB).".into());
         }
         if !self.store.lock().unwrap().is_linked(id) {
             return Err("That device isn't linked.".into());
         }
         let mut tls = self.connect(id).await?;
-        send(&mut tls, &Msg::OpenLink { url: url.to_string() })
+        send(&mut tls, &Msg::OpenLink { url: url.as_str().to_string() })
             .await
             .map_err(|e| e.to_string())?;
         answer(&mut tls).await
@@ -476,10 +476,11 @@ impl Service {
                 if !linked {
                     return reply_error(&mut tls, "This device isn't linked with it.").await;
                 }
-                if !is_web_url(&url) {
+                let Some(url) = web_url(&url) else {
                     return reply_error(&mut tls, "Only web links can be opened.").await;
-                }
-                self.hooks.open_link(&url);
+                };
+                // The parsed form: what was checked is what opens.
+                self.hooks.open_link(url.as_str());
                 send(&mut tls, &Msg::Ok).await
             }
             Msg::Unlink => {
@@ -560,10 +561,9 @@ fn is_hidden_char(c: char) -> bool {
     )
 }
 
-fn is_web_url(url: &str) -> bool {
-    url::Url::parse(url)
-        .map(|u| matches!(u.scheme(), "http" | "https"))
-        .unwrap_or(false)
+/// `url` parsed, if it is an http or https link.
+fn web_url(url: &str) -> Option<url::Url> {
+    url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
 }
 
 async fn answer(tls: &mut Tls) -> Result<(), String> {
