@@ -289,7 +289,9 @@ fn user_choice(scheme: &str) -> Option<String> {
         r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{}",
         scheme
     );
-    ["UserChoiceLatest", "UserChoice"]
+    // Newer Windows 11 builds keep the choice in `UserChoiceLatest\ProgId`
+    // and leave the old `UserChoice` behind, so the newest place wins.
+    [r"UserChoiceLatest\ProgId", "UserChoiceLatest", "UserChoice"]
         .iter()
         .find_map(|choice| {
             CURRENT_USER
