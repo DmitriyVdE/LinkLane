@@ -181,6 +181,19 @@ async fn an_unlink_reaches_an_offline_device_when_it_shows_up() {
     assert!(identity::Store::load(&a.dir).unwrap().unlinking.is_empty());
 }
 
+/// A device linked again while an unlink was on its way isn't sent the
+/// unlink: the new link wins.
+#[tokio::test]
+async fn a_link_made_meanwhile_isnt_undone() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    // As if unlinked and linked again while the tell was dialing.
+    assert!(!a.service.tell_unlinked(b.service.my_id(), true).await);
+    assert_eq!(b.service.view().linked.len(), 1);
+    assert_eq!(a.service.view().linked.len(), 1);
+}
+
 /// An unlinked device that sends a link first learns it from the answer,
 /// which also counts as telling it.
 #[tokio::test]

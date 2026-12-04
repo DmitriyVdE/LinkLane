@@ -1047,6 +1047,10 @@ impl Service {
         }
         let told = async {
             let (mut tls, _) = self.connect(id).await.ok()?;
+            // Linked again while this dialed: the new link wins.
+            if !self.store.lock().unwrap().is_unlinking(id, identity::now_secs()) {
+                return None;
+            }
             send(&mut tls, &Msg::Unlink).await.ok()?;
             answer(&mut tls).await.ok()
         }
