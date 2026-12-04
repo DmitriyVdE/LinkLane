@@ -1,7 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { LogicalSize } from "@tauri-apps/api/window";
 import { useTauriEvent } from "../../hooks/useTauriEvent";
 import { useApps } from "../../hooks/useApps";
 import AppButton from "./AppButton";
@@ -79,14 +78,20 @@ export default function PickerWindow() {
       return;
     }
 
-    const win = getCurrentWebviewWindow();
+    let lastHeight = 0;
     const resize = async (height: number) => {
+      // 0 while the list is being replaced: not a real size.
+      if (height <= 0) return;
       // Ensure minimum height of 120px (as set in tauri.conf.json)
       const windowHeight = Math.max(Math.ceil(height), 120);
-      try {
-        await win.setSize(new LogicalSize(250, windowHeight));
-      } catch (error) {
-        console.warn("Failed to resize window:", error);
+      if (windowHeight !== lastHeight) {
+        lastHeight = windowHeight;
+        try {
+          // Rust sets the size and keeps the picker centered where it put it.
+          await invoke("resize_picker", { height: windowHeight });
+        } catch (error) {
+          console.warn("Failed to resize window:", error);
+        }
       }
       setIsResized(true); // Still allow content to show even if resize fails
     };

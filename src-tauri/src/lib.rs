@@ -61,6 +61,7 @@ pub fn run() {
             set_app_hidden,
             set_app_hotkey,
             set_app_hotkeys,
+            resize_picker,
         ])
         .setup(|app| {
             // Hide from dock (agent app)
@@ -135,10 +136,65 @@ pub(crate) fn handle_incoming_url(app: &tauri::AppHandle, url: &str) {
 pub(crate) fn show_picker(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("picker") {
         window.unminimize().ok();
+        // Before showing, so the picker doesn't jump.
+        if !place_on_cursor_monitor(app, &window) {
+            window.center().ok();
+        }
         window.show().ok();
         window.set_focus().ok();
-        window.center().ok();
     }
+}
+
+/// Centers the window on the monitor under the mouse pointer, in that
+/// monitor's work area (without the taskbar or Dock). False when the pointer
+/// or its monitor can't be found.
+fn place_on_cursor_monitor(app: &tauri::AppHandle, window: &tauri::WebviewWindow) -> bool {
+    let Ok(cursor) = app.cursor_position() else {
+        return false;
+    };
+    let Ok(Some(monitor)) = app.monitor_from_point(cursor.x, cursor.y) else {
+        return false;
+    };
+    let area = monitor.work_area();
+    let center = (
+        area.position.x + (area.size.width / 2) as i32,
+        area.position.y + (area.size.height / 2) as i32,
+    );
+    *app.state::<AppState>().picker_center.lock().unwrap() = Some(center);
+    center_window_on(window, center, monitor.scale_factor())
+}
+
+/// Moves the window so its middle is at `center`. `scale` is the scale of
+/// the monitor `center` is on: the window's size is converted to it, as it may
+/// be on a monitor with another scale now.
+fn center_window_on(window: &tauri::WebviewWindow, center: (i32, i32), scale: f64) -> bool {
+    let (Ok(size), Ok(current_scale)) = (window.outer_size(), window.scale_factor()) else {
+        return false;
+    };
+    let size = size.to_logical::<f64>(current_scale).to_physical::<u32>(scale);
+    let (x, y) = centered_on(center, (size.width, size.height));
+    window
+        .set_position(tauri::PhysicalPosition::new(x, y))
+        .is_ok()
+}
+
+/// Sets the picker's height (logical pixels) and keeps it centered where
+/// LinkLane placed it. Both the size and the place are absolute, so calls
+/// that arrive out of order still end in the right spot.
+#[tauri::command]
+fn resize_picker(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, height: f64) {
+    window
+        .set_size(tauri::LogicalSize::new(250.0, height.max(120.0)))
+        .ok();
+    let center = *state.picker_center.lock().unwrap();
+    if let (Some(center), Ok(scale)) = (center, window.scale_factor()) {
+        center_window_on(&window, center, scale);
+    }
+}
+
+/// Top-left corner that puts the middle of a window of `size` at `center`.
+fn centered_on(center: (i32, i32), size: (u32, u32)) -> (i32, i32) {
+    (center.0 - (size.0 / 2) as i32, center.1 - (size.1 / 2) as i32)
 }
 
 fn rescan_apps_initial(state: &AppState) -> bool {
@@ -166,4 +222,19 @@ fn rescan_apps_initial(state: &AppState) -> bool {
 
     // Populate icon cache at startup so picker/preferences can render real app icons.
     commands::apps::cache_missing_icons(state, &browser_names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::centered_on;
+
+    #[test]
+    fn puts_the_middle_of_the_window_on_the_center() {
+        assert_eq!(centered_on((960, 516), (250, 300)), (835, 366));
+    }
+
+    #[test]
+    fn works_left_of_and_above_the_main_monitor() {
+        assert_eq!(centered_on((-1280, 500), (500, 600)), (-1530, 200));
+    }
 }
