@@ -24,6 +24,12 @@ pub fn installed_app_names() -> Vec<String> {
     }
 }
 
+/// `/Applications` holds every app, so the names are filtered by the known
+/// browsers.
+pub fn lists_only_browsers() -> bool {
+    false
+}
+
 /// The app's icon as a 64x64 PNG.
 pub fn app_icon_png(app_name: &str) -> Option<Vec<u8>> {
     let app_path = format!("/Applications/{}.app", app_name);

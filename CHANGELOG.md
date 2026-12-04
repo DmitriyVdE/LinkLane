@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Windows support.** The installer registers LinkLane as a browser, so you
+  can pick it in Settings › Apps › Default apps (Preferences › General opens
+  that page). The picker lists every browser registered with Windows, with
+  its icon, and opens links in it, private windows included. Press Ctrl+C to
+  copy the link. Opening a link in the background is macOS only.
+
 ### Fixed
 
 - **The first link after LinkLane starts opens.** When a link started

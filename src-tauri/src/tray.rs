@@ -24,10 +24,21 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         &[&restore, &open_from_clipboard, &preferences, &check_updates, &quit],
     )?;
 
+    // The tray icon is a black template image: macOS tints it to fit the menu
+    // bar, but on the Windows taskbar it would vanish, so Windows gets the
+    // app icon.
+    #[cfg(target_os = "macos")]
+    let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+    #[cfg(not(target_os = "macos"))]
+    let icon = match app.default_window_icon() {
+        Some(icon) => icon.clone(),
+        None => Image::from_bytes(include_bytes!("../icons/32x32.png"))?,
+    };
+
     let _tray = TrayIconBuilder::new()
         .menu(&menu)
-        .icon(Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?)
-        .icon_as_template(true)
+        .icon(icon)
+        .icon_as_template(cfg!(target_os = "macos"))
         .tooltip("LinkLane")
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "quit" => {
@@ -66,7 +77,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn show_preferences(app: &tauri::AppHandle) {
+pub(crate) fn show_preferences(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("preferences") {
         window.show().ok();
         window.set_focus().ok();

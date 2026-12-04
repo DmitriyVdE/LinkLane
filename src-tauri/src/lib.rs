@@ -23,7 +23,21 @@ pub fn run() {
     let settings = settings::load_settings();
     let app_state = AppState::new(settings);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // Windows starts a new `linklane.exe <url>` for every link. The plugin has
+    // to come first: it hands the arguments to the running LinkLane and ends
+    // the new process before the other plugins start.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        match platform::url_from_args(&args) {
+            Some(url) => handle_incoming_url(app, &url),
+            // Started again from the Start menu: show something.
+            None => tray::show_preferences(app),
+        }
+    }));
+
+    builder
         .plugin(tauri_plugin_log::Builder::new().level(log::LevelFilter::Debug).build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -80,6 +94,12 @@ pub fn run() {
                 if let Some(url) = urls.first() {
                     handle_incoming_url(app.handle(), url.as_str());
                 }
+            }
+
+            // On Windows the link that started LinkLane is in its arguments.
+            #[cfg(windows)]
+            if let Some(url) = platform::url_from_args(&std::env::args().collect::<Vec<_>>()) {
+                handle_incoming_url(app.handle(), &url);
             }
 
             // Initial scan: populate installed apps + icons in background
