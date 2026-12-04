@@ -222,6 +222,10 @@ pub struct Service {
     /// that was cancelled while it waited for the other device ends there.
     outgoing_generation: Mutex<u64>,
     discovery: Mutex<Option<Discovery>>,
+    /// mDNS goodbyes still being sent, in the background.
+    withdrawing: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Quitting: never listens again.
+    stopped_for_good: std::sync::atomic::AtomicBool,
     listener: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// Which listener run is current; one that was stopped meanwhile mustn't
     /// announce itself.
@@ -270,6 +274,8 @@ impl Service {
             outgoing: Mutex::new(None),
             outgoing_generation: Mutex::new(0),
             discovery: Mutex::new(None),
+            withdrawing: Mutex::new(Vec::new()),
+            stopped_for_good: std::sync::atomic::AtomicBool::new(false),
             listener: Mutex::new(None),
             run: Mutex::new(0),
             listening_port: Mutex::new(None),
@@ -322,18 +328,58 @@ impl Service {
     /// Stops listening and withdraws this device from mDNS, so others see
     /// it go at once instead of after the record expires. For going offline,
     /// quitting and restarting; safe to call more than once.
+    ///
+    /// The goodbye takes up to a second, so it is sent in the background:
+    /// this runs on the main thread (the Devices tab closing) and on async
+    /// workers. A new run waits for it before it announces again.
     pub fn shutdown(&self) {
-        let mut run = self.run.lock().unwrap();
-        *run += 1;
-        // Before `running()` turns false, and under the run lock, so no run
-        // sets them again.
-        *self.listening_port.lock().unwrap() = None;
-        *self.listen_problem.lock().unwrap() = None;
-        if let Some(listener) = self.listener.lock().unwrap().take() {
-            listener.abort();
+        self.stop(false);
+    }
+
+    /// For quitting: stops like `shutdown`, waits until the goodbye is
+    /// sent, and never starts listening again (a late call can't bring the
+    /// device back while the app exits).
+    pub fn stop_for_good(&self) {
+        self.stopped_for_good.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop(true);
+    }
+
+    fn stop(&self, wait: bool) {
+        let discovery = {
+            let mut run = self.run.lock().unwrap();
+            *run += 1;
+            // Before `running()` turns false, and under the run lock, so no
+            // run sets them again.
+            *self.listening_port.lock().unwrap() = None;
+            *self.listen_problem.lock().unwrap() = None;
+            if let Some(listener) = self.listener.lock().unwrap().take() {
+                listener.abort();
+            }
+            self.discovery.lock().unwrap().take()
+        };
+        if let Some(discovery) = discovery {
+            let withdraw = std::thread::spawn(move || discovery.shutdown());
+            self.withdrawing.lock().unwrap().push(withdraw);
         }
-        if let Some(discovery) = self.discovery.lock().unwrap().take() {
-            discovery.shutdown();
+        if wait {
+            for withdraw in std::mem::take(&mut *self.withdrawing.lock().unwrap()) {
+                withdraw.join().ok();
+            }
+        }
+    }
+
+    /// Waits until earlier goodbyes are sent, so one can't arrive after this
+    /// device announced itself again and make others drop it.
+    async fn withdrawn(&self) {
+        let pending = std::mem::take(&mut *self.withdrawing.lock().unwrap());
+        if !pending.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                for withdraw in pending {
+                    withdraw.join().ok();
+                }
+            })
+            .await
+            .ok();
         }
     }
 
@@ -456,6 +502,9 @@ impl Service {
 
     /// (Re)starts the listeners on the chosen port and announces it.
     fn listen(self: &Arc<Self>) {
+        if self.stopped_for_good.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let mut run = self.run.lock().unwrap();
         *run += 1;
         if let Some(old) = self.listener.lock().unwrap().take() {
@@ -541,6 +590,7 @@ impl Service {
             let port = if serving.0.is_empty() { None } else { port };
             if reported != Some((port, problem)) {
                 reported = Some((port, problem));
+                this.withdrawn().await;
                 this.listening(run, port, problem);
             }
             this.addr_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1422,7 +1472,7 @@ impl tauri::Resource for ShutdownGuard {}
 
 impl Drop for ShutdownGuard {
     fn drop(&mut self) {
-        self.0.shutdown();
+        self.0.stop_for_good();
     }
 }
 

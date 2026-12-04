@@ -600,6 +600,21 @@ async fn is_on_the_network_only_while_linked_or_the_tab_is_open() {
     assert!(!a.service.running());
 }
 
+#[tokio::test]
+async fn stays_offline_once_stopped_for_good() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    a.service.stop_for_good();
+    assert!(!a.service.running());
+    // Nothing brings it back while the app quits.
+    a.service.set_devices_tab(true);
+    a.service.set_port(Some(closed_port())).unwrap();
+    a.service.update_running();
+    assert!(!a.service.running());
+    assert!(a.service.view().listening_port.is_none());
+}
+
 #[test]
 fn starts_offline_with_nothing_linked() {
     let dir = std::env::temp_dir().join(format!("linklane-dev-offline-{}", rand::random::<u32>()));

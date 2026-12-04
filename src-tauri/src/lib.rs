@@ -170,7 +170,7 @@ pub fn run() {
             // once (also before an update restarts LinkLane).
             if let tauri::RunEvent::Exit = event {
                 if let Some(service) = app.try_state::<std::sync::Arc<devices::Service>>() {
-                    service.shutdown();
+                    service.stop_for_good();
                 }
             }
         });
