@@ -16,6 +16,9 @@ pub struct InstalledApp {
 pub fn get_installed_browsers() -> Vec<String> {
     let known = known_apps();
     let installed = crate::platform::installed_app_names();
+    if crate::platform::lists_only_browsers() {
+        return installed;
+    }
     installed
         .into_iter()
         .filter(|name| known.contains_key(name.as_str()))

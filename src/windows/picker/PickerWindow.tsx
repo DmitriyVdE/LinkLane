@@ -1,13 +1,13 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { LogicalSize } from "@tauri-apps/api/window";
 import { useTauriEvent } from "../../hooks/useTauriEvent";
 import { useApps } from "../../hooks/useApps";
 import AppButton from "./AppButton";
 import UrlBar from "./UrlBar";
 import { useKeyboardNav } from "./useKeyboardNav";
 import { useHideOnBlur } from "./useHideOnBlur";
+import { isMac } from "../../platform";
 
 export default function PickerWindow() {
   const [url, setUrl] = useState("");
@@ -66,43 +66,58 @@ export default function PickerWindow() {
   });
   useHideOnBlur();
 
-  // Auto-scale window height based on number of apps
+  // Fit the window to the list and URL bar. Measured rather than estimated:
+  // on Windows the window frame is drawn around the whole window, so any
+  // space below the content shows as an empty band.
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const showContent = isResized && !loading && !noUrlMessage;
+
   useEffect(() => {
-    const updateWindowSize = async () => {
-      const win = getCurrentWebviewWindow();
+    if (loading) {
+      setIsResized(false); // Reset when loading new data
+      return;
+    }
 
-      // Calculate heights
-      const appButtonHeight = 44; // h-11 in Tailwind = 44px
-      const padding = 16; // pt-3 pb-1 = 12px + 4px = 16px total
-      const urlBarHeight = url ? 72 : 0; // UrlBar height when visible (two rows + borders)
-      const baseHeight = padding + urlBarHeight;
-
-      // Calculate height for visible apps
-      const numApps = Math.max(visibleApps.length, 1); // At least show space for "No visible browsers" message
-      const maxAppsToShow = 5; // Show max 5 apps without scrolling
-      const appsToCalculate = Math.min(numApps, maxAppsToShow);
-
-      const calculatedHeight = baseHeight + (appsToCalculate * appButtonHeight);
-
+    let lastHeight = 0;
+    const resize = async (height: number) => {
+      // 0 while the list is being replaced: not a real size.
+      if (height <= 0) return;
       // Ensure minimum height of 120px (as set in tauri.conf.json)
-      const windowHeight = Math.max(calculatedHeight, 120);
-
-      try {
-        await win.setSize(new LogicalSize(250, windowHeight));
-        setIsResized(true);
-      } catch (error) {
-        console.warn('Failed to resize window:', error);
-        setIsResized(true); // Still allow content to show even if resize fails
+      const windowHeight = Math.max(Math.ceil(height), 120);
+      if (windowHeight !== lastHeight) {
+        lastHeight = windowHeight;
+        try {
+          // Rust sets the size and keeps the picker centered where it put it.
+          await invoke("resize_picker", { height: windowHeight });
+        } catch (error) {
+          console.warn("Failed to resize window:", error);
+        }
       }
+      setIsResized(true); // Still allow content to show even if resize fails
     };
 
-    // Only update size if we have loaded the apps data
-    if (!loading) {
-      updateWindowSize();
-    } else {
-      setIsResized(false); // Reset when loading new data
+    const content = contentRef.current;
+    if (!content) {
+      // First pass after loading: render the content so it can be measured.
+      setIsResized(true);
+      return;
     }
-  }, [visibleApps.length, url, loading]);
+
+    const observer = new ResizeObserver(() => resize(content.offsetHeight));
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [loading, isResized, noUrlMessage]);
+
+  // The list is rebuilt for every link while it is hidden, so focus and
+  // scroll to the selected browser once it shows.
+  useEffect(() => {
+    if (!showContent) return;
+    const button = buttonRefs.current[focusedIndex];
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView({ block: "nearest" });
+    // Only when the list (re)appears; useKeyboardNav handles arrow keys.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showContent]);
 
   useEffect(() => {
     if (focusedIndex >= visibleApps.length) {
@@ -129,7 +144,11 @@ export default function PickerWindow() {
   }, [refetch]);
 
   return (
-    <div className="flex w-screen select-none flex-col bg-white/80 dark:bg-gray-900/95 dark:text-white rounded-xl min-h-full">
+    <div
+      className={`flex w-screen select-none flex-col bg-white/80 dark:bg-gray-900/95 dark:text-white min-h-full ${
+        isMac ? "rounded-xl" : "rounded-lg"
+      }`}
+    >
       {!isResized || loading ? (
         <div className="flex flex-1 items-center justify-center">
           <div className="size-6 animate-spin rounded-full border-2 border-blue-500 border-t-transparent" />
@@ -140,36 +159,41 @@ export default function PickerWindow() {
             {noUrlMessage}
           </p>
         </div>
-      ) : (
-        <div
-          className="flex-1 px-2 pt-3 pb-1"
-          style={{
-            maxHeight: visibleApps.length > 5 ? '220px' : 'none', // 5 * 44px = 220px
-            overflowY: visibleApps.length > 5 ? 'auto' : 'visible'
-          }}
-        >
-          {visibleApps.length > 0 ? (
-            visibleApps.map((app, index) => (
-              <AppButton
-                key={app.name}
-                app={app}
-                url={url}
-                index={index}
-                focused={index === focusedIndex}
-                ref={(el) => {
-                  buttonRefs.current[index] = el;
-                }}
-              />
-            ))
-          ) : (
-            <p className="px-2 py-3 text-center text-sm text-gray-500 dark:text-gray-400">
-              No visible browsers. Unhide one in Preferences.
-            </p>
-          )}
+      ) : null}
+
+      {/* Rendered (invisible) while the window is resized, so it can be measured. */}
+      {!loading && !noUrlMessage && (
+        <div ref={contentRef} className={showContent ? "" : "invisible absolute inset-x-0 top-0"}>
+          <div
+            className="picker-list px-2 pt-3 pb-1"
+            style={{
+              maxHeight: visibleApps.length > 5 ? "236px" : "none", // 5 * 44px + padding
+              overflowY: visibleApps.length > 5 ? "auto" : "visible",
+            }}
+          >
+            {visibleApps.length > 0 ? (
+              visibleApps.map((app, index) => (
+                <AppButton
+                  key={app.name}
+                  app={app}
+                  url={url}
+                  index={index}
+                  focused={index === focusedIndex}
+                  ref={(el) => {
+                    buttonRefs.current[index] = el;
+                  }}
+                />
+              ))
+            ) : (
+              <p className="px-2 py-3 text-center text-sm text-gray-500 dark:text-gray-400">
+                No visible browsers. Unhide one in Preferences.
+              </p>
+            )}
+          </div>
+
+          <UrlBar url={url} />
         </div>
       )}
-
-      {isResized && !loading && <UrlBar url={url} />}
     </div>
   );
 }

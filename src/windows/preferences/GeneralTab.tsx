@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useState, useEffect } from "react";
+import { isMac } from "../../platform";
 
 export default function GeneralTab() {
   const [isDefault, setIsDefault] = useState(false);
@@ -46,7 +47,9 @@ export default function GeneralTab() {
           <p className="text-sm font-medium">Default web browser</p>
           {!isDefault && (
             <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-              System Settings will open — select LinkLane to confirm.
+              {isMac
+                ? "System Settings will open — select LinkLane to confirm."
+                : "Settings will open — click Set default under LinkLane."}
             </p>
           )}
         </div>

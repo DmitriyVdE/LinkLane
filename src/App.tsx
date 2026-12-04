@@ -24,8 +24,10 @@ function App() {
     );
   }
 
+  // The picker window is transparent: a light placeholder would flash
+  // before the picker draws.
   return (
-    <Suspense fallback={<WindowFallback />}>
+    <Suspense fallback={null}>
       <PickerWindow />
     </Suspense>
   );
