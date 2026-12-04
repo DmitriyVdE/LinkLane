@@ -36,6 +36,17 @@ pub fn installed_app_names() -> Vec<String> {
     browsers().into_iter().map(|b| b.name).collect()
 }
 
+/// An id of this Windows installation (`MachineGuid`), to tell computers
+/// apart.
+pub fn machine_id() -> Option<String> {
+    LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Cryptography")
+        .ok()?
+        .get_string("MachineGuid")
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
 /// The computer's name: its full host name (`COMPUTERNAME` is the NetBIOS
 /// name, cut to 15 characters and in capitals).
 pub fn computer_name() -> String {

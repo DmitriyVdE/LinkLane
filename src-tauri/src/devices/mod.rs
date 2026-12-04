@@ -10,6 +10,8 @@ mod wire;
 
 pub mod commands;
 
+pub use identity::default_dir;
+
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};

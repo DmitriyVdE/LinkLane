@@ -135,7 +135,7 @@ pub fn run() {
 
             // Linked devices on the local network.
             match devices::Service::new(
-                settings::app_dir(),
+                devices::default_dir(),
                 std::sync::Arc::new(devices::commands::AppHooks(app.handle().clone())),
             ) {
                 Ok(service) => {

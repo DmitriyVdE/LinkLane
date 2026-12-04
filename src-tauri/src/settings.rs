@@ -28,16 +28,11 @@ impl Default for Settings {
     }
 }
 
-/// Where LinkLane keeps its files.
-pub fn app_dir() -> PathBuf {
+fn settings_path() -> PathBuf {
     let config_dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let app_dir = config_dir.join("com.eliostruyf.linklane");
     fs::create_dir_all(&app_dir).ok();
-    app_dir
-}
-
-fn settings_path() -> PathBuf {
-    app_dir().join("settings.json")
+    app_dir.join("settings.json")
 }
 
 pub fn load_settings() -> Settings {

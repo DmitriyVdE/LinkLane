@@ -24,6 +24,18 @@ pub fn installed_app_names() -> Vec<String> {
     }
 }
 
+/// The Mac's hardware UUID (`IOPlatformUUID`), to tell computers apart.
+/// Migration Assistant copies files, not this.
+pub fn machine_id() -> Option<String> {
+    let out = Command::new("ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| line.contains("\"IOPlatformUUID\""))
+        .and_then(|line| line.split('"').nth(3))
+        .map(str::to_string)
+        .filter(|id| !id.is_empty())
+}
+
 /// The computer's name as set in System Settings → General → Sharing.
 /// Asked once: it is shown often, and `scutil` is a process start.
 pub fn computer_name() -> String {

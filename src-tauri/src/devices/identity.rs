@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 const CERT_FILE: &str = "device-cert.der";
 const KEY_FILE: &str = "device-key.der";
 const STORE_FILE: &str = "devices.json";
+/// A hash of the computer's id (`platform::machine_id`), to notice when the
+/// files were copied to another computer.
+const MACHINE_FILE: &str = "device-machine";
 
 /// This device's TLS identity. The certificate is self-signed; other devices
 /// pin its id when they link.
@@ -35,17 +38,53 @@ pub fn device_id(cert_der: &[u8]) -> String {
     hex::encode(Sha256::digest(cert_der))
 }
 
-/// Loads this device's identity from `dir`, or makes one on first use. A key
-/// or certificate that is missing, unreadable or doesn't fit the other one is
-/// moved aside (`*.bad`) and a new identity is made: linked devices then have
-/// to link again, but the feature keeps working.
+/// Where this device's identity and links are kept: on Windows in the
+/// local (not roaming) app data, so a roaming profile doesn't take them to
+/// another computer; on macOS in Application Support. Either way the files
+/// are tied to the computer (`MACHINE_FILE`).
+pub fn default_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    let base = dirs::data_local_dir();
+    #[cfg(not(windows))]
+    let base = dirs::config_dir();
+    base.unwrap_or_else(|| ".".into()).join("com.eliostruyf.linklane")
+}
+
+/// Loads this device's identity from `dir`, or makes one on first use.
 pub fn load_or_create(dir: &Path) -> io::Result<Identity> {
+    load_or_create_on(dir, crate::platform::machine_id().as_deref())
+}
+
+/// `load_or_create` on the computer with the id `machine`. A key or
+/// certificate that is missing, unreadable or doesn't fit the other one is
+/// moved aside (`*.bad`) and a new identity is made: linked devices then have
+/// to link again, but the feature keeps working. Files that came from
+/// another computer (Migration Assistant, a copied profile) are moved aside
+/// too, so two computers never share one identity.
+pub fn load_or_create_on(dir: &Path, machine: Option<&str>) -> io::Result<Identity> {
     let cert_path = dir.join(CERT_FILE);
     let key_path = dir.join(KEY_FILE);
+    let machine_path = dir.join(MACHINE_FILE);
+    let machine = machine.map(|m| hex::encode(Sha256::digest(m.as_bytes())));
+    let recorded = fs::read_to_string(&machine_path).ok();
+    let moved = match (&machine, &recorded) {
+        (Some(now), Some(then)) => now != then.trim(),
+        _ => false,
+    };
 
-    if let (Ok(cert), Ok(key)) = (fs::read(&cert_path), fs::read(&key_path)) {
+    if moved {
+        log::warn!("devices: these files come from another computer, making a new identity");
+        for path in [&cert_path, &key_path, &dir.join(STORE_FILE)] {
+            if path.exists() {
+                move_aside_as(path, "from-another-computer");
+            }
+        }
+    } else if let (Ok(cert), Ok(key)) = (fs::read(&cert_path), fs::read(&key_path)) {
         let identity = Identity::from_der(cert, key);
         if super::wire::server_config(&identity).is_ok() {
+            if let (Some(machine), None) = (&machine, &recorded) {
+                write_atomic(&machine_path, machine.as_bytes())?;
+            }
             return Ok(identity);
         }
         log::warn!("devices: this device's key or certificate is damaged, making a new one");
@@ -62,6 +101,9 @@ pub fn load_or_create(dir: &Path) -> io::Result<Identity> {
     fs::create_dir_all(dir)?;
     write_private(&key_path, &key)?;
     write_atomic(&cert_path, &cert)?;
+    if let Some(machine) = &machine {
+        write_atomic(&machine_path, machine.as_bytes())?;
+    }
     Ok(Identity::from_der(cert, key))
 }
 
@@ -78,8 +120,13 @@ impl Identity {
 /// Renames `path` to `path.bad` (replacing an older one), so a damaged file
 /// is kept for a look but no longer used.
 fn move_aside(path: &Path) {
+    move_aside_as(path, "bad");
+}
+
+fn move_aside_as(path: &Path, suffix: &str) {
     let mut bad = path.as_os_str().to_owned();
-    bad.push(".bad");
+    bad.push(".");
+    bad.push(suffix);
     if let Err(e) = fs::rename(path, &bad) {
         log::warn!("devices: couldn't move {} aside: {e}", path.display());
     }
@@ -231,6 +278,25 @@ mod tests {
         assert_ne!(load_or_create(&a).unwrap().id, first.id);
         fs::remove_dir_all(&a).ok();
         fs::remove_dir_all(&b).ok();
+    }
+
+    #[test]
+    fn makes_a_new_identity_on_another_computer() {
+        let dir = temp_dir("moved");
+        let first = load_or_create_on(&dir, Some("mac-1")).unwrap();
+        let mut store = Store::default();
+        store.link("a", "PC");
+        store.save(&dir).unwrap();
+        assert_eq!(load_or_create_on(&dir, Some("mac-1")).unwrap().id, first.id);
+
+        // Migrated to another Mac: a new identity, and its links were the
+        // old computer's.
+        let second = load_or_create_on(&dir, Some("mac-2")).unwrap();
+        assert_ne!(second.id, first.id);
+        assert!(Store::load(&dir).linked.is_empty());
+        assert!(dir.join("devices.json.from-another-computer").exists());
+        assert_eq!(load_or_create_on(&dir, Some("mac-2")).unwrap().id, second.id);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
