@@ -110,11 +110,29 @@ async fn a_wrong_code_links_nothing() {
 async fn refuses_links_from_a_device_it_isnt_linked_with() {
     let (a, b) = (device("Mac").await, device("PC").await);
     introduce(&a, &b);
-    // a thinks it is linked, b never agreed.
+    // a thinks it is linked, b never agreed (or unlinked while a was away).
     a.service.store.lock().unwrap().link(b.service.my_id(), "PC");
     let err = a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap_err();
-    assert!(err.contains("isn't linked"), "{err}");
+    assert!(err.contains("PC unlinked this computer"), "{err}");
     assert!(b.hooks.opened.lock().unwrap().is_empty());
+    // a drops b, on disk too.
+    assert!(a.service.view().linked.is_empty());
+    assert!(identity::Store::load(&a.dir).linked.is_empty());
+}
+
+#[tokio::test]
+async fn an_unlink_while_offline_reaches_the_other_side_later() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    introduce(&b, &a);
+    link(&a, &b).await;
+    // b unlinks while a is away: only b forgets.
+    b.service.peers.lock().unwrap().clear();
+    b.service.unlink(a.service.my_id()).await.unwrap();
+    assert_eq!(a.service.view().linked.len(), 1);
+    // a's next send tells it.
+    assert!(a.service.send_link(b.service.my_id(), "https://example.com").await.is_err());
+    assert!(a.service.view().linked.is_empty());
 }
 
 #[tokio::test]

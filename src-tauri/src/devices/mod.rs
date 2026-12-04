@@ -423,11 +423,26 @@ impl Service {
         if !self.store.lock().unwrap().is_linked(id) {
             return Err("That device isn't linked.".into());
         }
-        let (mut tls, _) = self.connect(id).await?;
+        let (mut tls, name) = self.connect(id).await?;
         send(&mut tls, &Msg::OpenLink { url: url.as_str().to_string() })
             .await
             .map_err(|e| e.to_string())?;
-        answer(&mut tls).await
+        match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
+            Ok(Ok(Msg::NotLinked)) => {
+                // It unlinked while this side was offline. The connection is
+                // pinned to its certificate, so this really comes from it.
+                {
+                    let mut store = self.store.lock().unwrap();
+                    store.unlink(id);
+                    self.save(&store).ok();
+                }
+                self.hooks.changed();
+                Err(format!(
+                    "{name} unlinked this computer, so it was removed here too. Link them again to send links."
+                ))
+            }
+            other => answer_from(other),
+        }
     }
 
     /// Asks the device `id` to link. It shows a code, which goes to `finish_link`.
@@ -541,7 +556,7 @@ impl Service {
         match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
             Msg::OpenLink { url } => {
                 if !linked {
-                    return reply_error(&mut tls, "This device isn't linked with it.").await;
+                    return send(&mut tls, &Msg::NotLinked).await;
                 }
                 let Some(url) = web_url(&url) else {
                     return reply_error(&mut tls, "Only web links can be opened.").await;
@@ -634,7 +649,11 @@ fn web_url(url: &str) -> Option<url::Url> {
 }
 
 async fn answer(tls: &mut Tls) -> Result<(), String> {
-    match timeout(STEP_TIMEOUT, recv(tls)).await {
+    answer_from(timeout(STEP_TIMEOUT, recv(tls)).await)
+}
+
+fn answer_from(received: Result<io::Result<Msg>, tokio::time::error::Elapsed>) -> Result<(), String> {
+    match received {
         Ok(Ok(Msg::Ok)) => Ok(()),
         Ok(Ok(Msg::Error { message })) => Err(message),
         Ok(Ok(_)) => Err("Unexpected answer.".into()),
