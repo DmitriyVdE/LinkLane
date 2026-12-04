@@ -5,6 +5,9 @@ import { isMac } from "../../platform";
 export default function GeneralTab() {
   const [isDefault, setIsDefault] = useState(false);
   const [appCount, setAppCount] = useState(0);
+  // Asked inline: `window.confirm()` returns false without asking in macOS'
+  // web view, so the reset would never run there.
+  const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
     invoke<boolean>("is_default_browser").then(setIsDefault).catch(() => { });
@@ -32,11 +35,10 @@ export default function GeneralTab() {
   };
 
   const handleReset = async () => {
-    if (confirm("Are you sure you wish to reset all preferences?")) {
-      await invoke("factory_reset");
-      const count = await invoke<number>("get_installed_app_count");
-      setAppCount(count);
-    }
+    setConfirmReset(false);
+    await invoke("factory_reset");
+    const count = await invoke<number>("get_installed_app_count");
+    setAppCount(count);
   };
 
   return (
@@ -97,12 +99,23 @@ export default function GeneralTab() {
         <div>
           <p className="text-sm font-medium">Factory reset</p>
           <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-            Restores all preferences to initial defaults.
+            {confirmReset
+              ? "Are you sure you wish to reset all preferences?"
+              : "Restores all preferences to initial defaults."}
           </p>
         </div>
-        <div className="ml-6 shrink-0">
+        <div className="ml-6 flex shrink-0 gap-2">
+          {confirmReset && (
+            <button
+              onClick={() => setConfirmReset(false)}
+              className="rounded-md bg-gray-100 px-3 py-1.5 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600"
+              type="button"
+            >
+              Cancel
+            </button>
+          )}
           <button
-            onClick={handleReset}
+            onClick={confirmReset ? handleReset : () => setConfirmReset(true)}
             className="rounded-md bg-red-50 px-3 py-1.5 text-sm font-medium text-red-600 hover:bg-red-100 dark:bg-red-900/30 dark:text-red-400 dark:hover:bg-red-900/50"
             type="button"
           >
