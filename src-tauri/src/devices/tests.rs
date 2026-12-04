@@ -6,6 +6,7 @@ use super::*;
 struct TestHooks {
     opened: Mutex<Vec<String>>,
     code: Mutex<Option<String>>,
+    changes: std::sync::atomic::AtomicUsize,
 }
 
 impl Hooks for TestHooks {
@@ -16,7 +17,9 @@ impl Hooks for TestHooks {
         *self.code.lock().unwrap() = Some(code.to_string());
     }
     fn code_done(&self) {}
-    fn changed(&self) {}
+    fn changed(&self) {
+        self.changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 struct Device {
@@ -367,7 +370,11 @@ async fn allow_linking_turns_itself_off() {
     *b.service.link_window_length.lock().unwrap() = Duration::from_millis(200);
     b.service.allow_linking(true).unwrap();
     assert!(b.service.view().allow_linking);
+    let changes = || b.hooks.changes.load(std::sync::atomic::Ordering::Relaxed);
+    let before = changes();
     assert!(eventually(|| !b.service.view().allow_linking).await);
+    // The tab is told, so the switch turns off.
+    assert!(eventually(|| changes() > before).await);
     assert!(a.service.start_link(b.service.my_id()).await.is_err());
     assert!(!b.service.view().linking_locked);
 }
@@ -464,4 +471,34 @@ async fn factory_reset_keeps_links() {
     assert_eq!((store.name, store.port), (None, None));
     assert_eq!(store.linked.len(), 1);
     assert!(a.service.running());
+}
+
+#[tokio::test]
+async fn the_receiver_refuses_non_web_links_too() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    // A sender without its own check.
+    let (mut tls, _) = a.service.connect(b.service.my_id()).await.unwrap();
+    send(&mut tls, &Msg::OpenLink { url: "file:///etc/passwd".into() }).await.unwrap();
+    match recv(&mut tls).await.unwrap() {
+        Msg::Error { message } => assert!(message.contains("Only web links"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(b.hooks.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn drops_connections_that_dont_come_from_the_local_network() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    link(&a, &b).await;
+    // In normal use a loopback connection isn't from a LAN adapter.
+    b.service.allow_loopback.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(a.service.send_link(b.service.my_id(), "https://example.com").await.is_err());
+    assert!(b.hooks.opened.lock().unwrap().is_empty());
+    b.service.allow_linking(true).unwrap();
+    let c = device("Other").await;
+    introduce(&c, &b);
+    assert!(c.service.start_link(b.service.my_id()).await.is_err());
 }

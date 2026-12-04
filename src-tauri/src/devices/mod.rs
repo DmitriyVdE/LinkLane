@@ -162,8 +162,10 @@ pub struct Service {
     listen_problem: Mutex<Option<String>>,
     /// Limits the connections handled at once.
     handlers: Arc<tokio::sync::Semaphore>,
-    /// Tests: accept 127.0.0.1 (normal use refuses it) and stay off mDNS.
+    /// Tests: listen on 127.0.0.1 and stay off mDNS.
     testing: bool,
+    /// Tests: take connections on 127.0.0.1 (normal use refuses them).
+    allow_loopback: std::sync::atomic::AtomicBool,
 }
 
 impl Service {
@@ -197,6 +199,7 @@ impl Service {
             listen_problem: Mutex::new(None),
             handlers: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             testing,
+            allow_loopback: std::sync::atomic::AtomicBool::new(testing),
         }))
     }
 
@@ -863,7 +866,8 @@ impl Service {
     /// listeners only take local-network addresses, but an address can move
     /// to another adapter after it was bound.
     fn accepts(&self, local: SocketAddr) -> bool {
-        (self.testing && local.ip().is_loopback()) || net::accepts_local(local.ip(), &net::lan_addrs())
+        let loopback_ok = self.allow_loopback.load(std::sync::atomic::Ordering::Relaxed);
+        (loopback_ok && local.ip().is_loopback()) || net::accepts_local(local.ip(), &net::lan_addrs())
     }
 
     async fn handle(self: &Arc<Self>, tcp: TcpStream) -> io::Result<()> {

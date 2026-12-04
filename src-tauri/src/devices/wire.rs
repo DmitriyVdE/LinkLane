@@ -193,6 +193,80 @@ impl ClientCertVerifier for AnyDevice {
 mod tests {
     use super::*;
 
+    fn new_identity() -> Identity {
+        let made = rcgen::generate_simple_self_signed(vec!["linklane".to_string()]).unwrap();
+        Identity::from_der(made.cert.der().to_vec(), made.key_pair.serialize_der())
+    }
+
+    /// Presents one device's certificate but signs with another key, like
+    /// someone who copied a linked device's (public) certificate.
+    #[derive(Debug)]
+    struct Impostor(Arc<rustls::sign::CertifiedKey>);
+
+    impl Impostor {
+        fn new(cert_of: &Identity, key_of: &Identity) -> Impostor {
+            let key = provider().key_provider.load_private_key(key_of.key.clone_key()).unwrap();
+            Impostor(Arc::new(rustls::sign::CertifiedKey::new(vec![cert_of.cert.clone()], key)))
+        }
+    }
+
+    impl rustls::server::ResolvesServerCert for Impostor {
+        fn resolve(&self, _hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    impl rustls::client::ResolvesClientCert for Impostor {
+        fn resolve(&self, _hints: &[&[u8]], _schemes: &[SignatureScheme]) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    /// Runs a handshake; whether each side finished it.
+    async fn handshake(client: Arc<rustls::ClientConfig>, server: Arc<rustls::ServerConfig>) -> (bool, bool) {
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let connect = tokio_rustls::TlsConnector::from(client).connect(server_name(), c);
+        let accept = tokio_rustls::TlsAcceptor::from(server).accept(s);
+        let timeout = std::time::Duration::from_secs(5);
+        let (c, s) = tokio::join!(tokio::time::timeout(timeout, connect), tokio::time::timeout(timeout, accept));
+        (matches!(c, Ok(Ok(_))), matches!(s, Ok(Ok(_))))
+    }
+
+    #[tokio::test]
+    async fn real_certificates_shake_hands() {
+        let (a, b) = (new_identity(), new_identity());
+        let (client, server) = handshake(client_config(&a).unwrap(), server_config(&b).unwrap()).await;
+        assert!(client && server);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_server_with_a_copied_certificate() {
+        let (a, b, other) = (new_identity(), new_identity(), new_identity());
+        let server = rustls::ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(AnyDevice(provider())))
+            .with_cert_resolver(Arc::new(Impostor::new(&b, &other)));
+        let (client, _) = handshake(client_config(&a).unwrap(), Arc::new(server)).await;
+        assert!(!client, "the client took b's certificate signed with another key");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_client_with_a_copied_certificate() {
+        let (a, b, other) = (new_identity(), new_identity(), new_identity());
+        let client = rustls::ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyDevice(provider())))
+            .with_client_cert_resolver(Arc::new(Impostor::new(&b, &other)));
+        let (_, server) = handshake(Arc::new(client), server_config(&a).unwrap()).await;
+        assert!(!server, "the server took b's certificate signed with another key");
+    }
+
     #[tokio::test]
     async fn round_trips_messages() {
         let (mut a, mut b) = tokio::io::duplex(1024);

@@ -136,6 +136,44 @@ mod tests {
         assert!(a.is_err() && b.is_err());
     }
 
+    /// A responder that knows the code but answers the confirmation with
+    /// `reply(key, initiator's mac)` instead of its own proof.
+    async fn fake_responder<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, code: &str, reply: fn(&[u8], String) -> String) {
+        let inbound = recv_spake(stream).await.unwrap();
+        let (id_a, id_b) = spake_ids();
+        let (state, outbound) = Spake2::<Ed25519Group>::start_b(&Password::new(code.as_bytes()), &id_a, &id_b);
+        send(stream, &Msg::PairSpake { msg: hex::encode(outbound) }).await.unwrap();
+        let key = state.finish(&inbound).unwrap();
+        let Msg::PairConfirm { mac } = recv(stream).await.unwrap() else {
+            panic!("expected a confirmation");
+        };
+        send(stream, &Msg::PairConfirm { mac: reply(&key, mac) }).await.unwrap();
+    }
+
+    async fn initiate_against(reply: fn(&[u8], String) -> String) -> io::Result<()> {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let responder = tokio::spawn(async move { fake_responder(&mut b, "123456", reply).await });
+        let result = initiate(&mut a, "123456", "id-a", "id-b").await;
+        responder.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn initiator_accepts_the_right_proof() {
+        assert!(initiate_against(|key, _| make_mac(key, "b", "id-a", "id-b")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn initiator_checks_the_proof() {
+        assert!(initiate_against(|_, _| "00".repeat(32)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn initiator_refuses_its_own_proof_sent_back() {
+        // Without the role in the MAC, both sides' proofs would be equal.
+        assert!(initiate_against(|_, theirs| theirs).await.is_err());
+    }
+
     #[test]
     fn codes_have_six_digits() {
         for _ in 0..100 {

@@ -108,7 +108,7 @@ pub fn load_or_create_on(dir: &Path, machine: Option<&str>) -> io::Result<Identi
 }
 
 impl Identity {
-    fn from_der(cert: Vec<u8>, key: Vec<u8>) -> Identity {
+    pub(super) fn from_der(cert: Vec<u8>, key: Vec<u8>) -> Identity {
         Identity {
             id: device_id(&cert),
             cert: CertificateDer::from(cert),

@@ -261,6 +261,29 @@ mod tests {
         assert!(is_tunnel_name("feth1234"));
     }
 
+    /// Windows sends from an address only through the adapter that has it,
+    /// so dialing from the chosen adapter's address picks that adapter.
+    /// (127.0.0.2 is a loopback address Windows has without setup.)
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dials_from_the_chosen_adapters_address() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let via = lan("test", [127, 0, 0, 2], [255, 0, 0, 0]);
+        let accepted = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+        let _stream = connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), Some(&via), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(accepted.await.unwrap().ip(), IpAddr::from([127, 0, 0, 2]));
+    }
+
+    #[tokio::test]
+    async fn listens_on_the_given_address_only() {
+        let lo = lan("lo", [127, 0, 0, 1], [255, 0, 0, 0]);
+        let listener = listen_on(&lo, 0).unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), IpAddr::from([127, 0, 0, 1]));
+    }
+
     #[test]
     fn tries_addresses_on_a_shared_subnet_first() {
         let wifi = lan("en0", [192, 168, 1, 20], [255, 255, 255, 0]);
