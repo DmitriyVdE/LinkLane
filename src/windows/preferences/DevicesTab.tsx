@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useDevices } from "../../hooks/useDevices";
 import { isMac } from "../../platform";
 import type { DeviceView } from "../../types";
@@ -20,7 +20,10 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   const [name, setName] = useState("");
   const [port, setPort] = useState("");
   const [portError, setPortError] = useState("");
-  const [linking, setLinking] = useState<DeviceView | null>(null);
+  // A link this computer is making: asking the other one, then waiting for
+  // the code it shows.
+  const [linking, setLinking] = useState<{ device: DeviceView; stage: "asking" | "code" } | null>(null);
+  const attempt = useRef(0);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -63,16 +66,18 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   };
 
   const startLink = async (device: DeviceView) => {
+    const thisAttempt = ++attempt.current;
     setError("");
-    setBusy(true);
+    setCode("");
+    setLinking({ device, stage: "asking" });
     try {
       await invoke("start_device_link", { id: device.id });
-      setLinking(device);
-      setCode("");
+      if (attempt.current === thisAttempt) setLinking({ device, stage: "code" });
     } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy(false);
+      if (attempt.current === thisAttempt) {
+        setError(String(err));
+        setLinking(null);
+      }
     }
   };
 
@@ -100,6 +105,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   };
 
   const cancelLink = async () => {
+    attempt.current++;
     setLinking(null);
     await invoke("cancel_device_link").catch(() => {});
   };
@@ -245,6 +251,40 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
           Other computers running LinkLane. On the other computer, open Devices and turn on Allow linking. Then click
           Link here and type the code it shows.
         </p>
+        {/* Not inside the device's row: it stays when the device drops off the list. */}
+        {linking && (
+          <div className="mt-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-800">
+            {linking.stage === "asking" ? (
+              <div className="flex items-center justify-between gap-2">
+                <p className="min-w-0 break-words text-sm">Asking {linking.device.name}…</p>
+                <button onClick={cancelLink} className={secondary} type="button">
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <>
+                <p className="break-words text-sm">Type the code {linking.device.name} shows:</p>
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    autoFocus
+                    value={code}
+                    onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    onKeyDown={(e) => e.key === "Enter" && code.length === 6 && finishLink()}
+                    placeholder="6 digits"
+                    inputMode="numeric"
+                    className="w-40 rounded-md border border-gray-300 bg-white px-2 py-1 font-mono text-sm dark:border-gray-600 dark:bg-gray-900"
+                  />
+                  <button onClick={finishLink} disabled={busy || code.length !== 6} className={primary} type="button">
+                    Link
+                  </button>
+                  <button onClick={cancelLink} disabled={busy} className={secondary} type="button">
+                    Cancel
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {devices.nearby.length === 0 ? (
           <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
             None found. Both computers need LinkLane running on the same network.
@@ -254,39 +294,16 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
         ) : (
           <ul className="mt-3 space-y-2">
             {devices.nearby.map((device) => (
-              <li key={device.id}>
-                <div className="flex items-center justify-between">
-                  <span className="text-sm">{device.name}</span>
-                  {linking?.id !== device.id && (
-                    <button
-                      onClick={() => startLink(device)}
-                      disabled={busy || linking !== null}
-                      className={primary}
-                      type="button"
-                    >
-                      Link
-                    </button>
-                  )}
-                </div>
-                {linking?.id === device.id && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <input
-                      autoFocus
-                      value={code}
-                      onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      onKeyDown={(e) => e.key === "Enter" && code.length === 6 && finishLink()}
-                      placeholder={`Code shown on ${device.name}`}
-                      inputMode="numeric"
-                      className="w-56 rounded-md border border-gray-300 bg-white px-2 py-1 font-mono text-sm dark:border-gray-600 dark:bg-gray-800"
-                    />
-                    <button onClick={finishLink} disabled={busy || code.length !== 6} className={primary} type="button">
-                      Link
-                    </button>
-                    <button onClick={cancelLink} disabled={busy} className={secondary} type="button">
-                      Cancel
-                    </button>
-                  </div>
-                )}
+              <li key={device.id} className="flex items-center justify-between">
+                <span className="text-sm">{device.name}</span>
+                <button
+                  onClick={() => startLink(device)}
+                  disabled={busy || linking !== null}
+                  className={primary}
+                  type="button"
+                >
+                  Link
+                </button>
               </li>
             ))}
           </ul>
