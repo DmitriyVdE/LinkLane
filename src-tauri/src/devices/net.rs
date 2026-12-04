@@ -73,7 +73,7 @@ pub fn is_tunnel_adapter(if_type: u32, is_tunnel_type: bool, description: &str) 
 
 #[cfg(windows)]
 mod windows_tunnels {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -84,21 +84,42 @@ mod windows_tunnels {
     };
     use windows::Win32::NetworkManagement::Ndis::TUNNEL_TYPE_NONE;
 
-    /// mDNS asks about every adapter every few seconds, so the list is
-    /// kept for a moment.
-    static CACHE: Mutex<Option<(Instant, HashSet<String>)>> = Mutex::new(None);
+    /// Every adapter by GUID name, and whether it is a tunnel. mDNS asks
+    /// about every adapter every few seconds, so the list is kept for a
+    /// moment; an adapter it doesn't know yet (one that just appeared, such
+    /// as a VPN that connected) makes it look again at once.
+    static CACHE: Mutex<Option<(Instant, HashMap<String, bool>)>> = Mutex::new(None);
 
     /// Whether the adapter (by its GUID name, `Interface::adapter_name`) is
     /// a VPN or tunnel.
     pub fn is_tunnel(adapter_name: &str) -> bool {
-        let mut cache = CACHE.lock().unwrap();
-        if !cache.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(5)) {
-            *cache = Some((Instant::now(), scan()));
-        }
-        cache.as_ref().is_some_and(|(_, names)| names.contains(adapter_name))
+        adapters(adapter_name).get(adapter_name).copied().unwrap_or(false)
     }
 
-    fn scan() -> HashSet<String> {
+    /// The adapter list, looked at again when it is old or doesn't have
+    /// `name` (at most every 200 ms, as an adapter Windows doesn't list
+    /// would otherwise make it look every time).
+    fn adapters(name: &str) -> HashMap<String, bool> {
+        let mut cache = CACHE.lock().unwrap();
+        let stale = match cache.as_ref() {
+            None => true,
+            Some((at, names)) => {
+                at.elapsed() >= Duration::from_secs(5)
+                    || (!names.contains_key(name) && at.elapsed() >= Duration::from_millis(200))
+            }
+        };
+        if stale {
+            *cache = Some((Instant::now(), scan()));
+        }
+        cache.as_ref().map(|(_, names)| names.clone()).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn knows(adapter_name: &str) -> bool {
+        adapters(adapter_name).contains_key(adapter_name)
+    }
+
+    fn scan() -> HashMap<String, bool> {
         const AF_INET: u32 = 2;
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut size: u32 = 16 * 1024;
@@ -112,24 +133,24 @@ mod windows_tunnels {
             }
             if result != NO_ERROR.0 {
                 log::debug!("devices: GetAdaptersAddresses failed ({result})");
-                return HashSet::new();
+                return HashMap::new();
             }
-            let mut tunnels = HashSet::new();
+            let mut adapters = HashMap::new();
             let mut next = first.cast_const();
             while !next.is_null() {
                 // SAFETY: a list Windows just wrote into `buf`, which outlives this loop.
                 let adapter = unsafe { &*next };
                 let description = unsafe { adapter.Description.to_string() }.unwrap_or_default();
-                if super::is_tunnel_adapter(adapter.IfType, adapter.TunnelType != TUNNEL_TYPE_NONE, &description) {
-                    if let Ok(name) = unsafe { adapter.AdapterName.to_string() } {
-                        tunnels.insert(name);
-                    }
+                let tunnel =
+                    super::is_tunnel_adapter(adapter.IfType, adapter.TunnelType != TUNNEL_TYPE_NONE, &description);
+                if let Ok(name) = unsafe { adapter.AdapterName.to_string() } {
+                    adapters.insert(name, tunnel);
                 }
                 next = adapter.Next;
             }
-            return tunnels;
+            return adapters;
         }
-        HashSet::new()
+        HashMap::new()
     }
 }
 
@@ -329,6 +350,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(accepted.await.unwrap().ip(), IpAddr::from([127, 0, 0, 2]));
+    }
+
+    /// The adapter list has every adapter, not just the tunnels, so a
+    /// new one can be told from one it already looked at.
+    #[cfg(windows)]
+    #[test]
+    fn knows_every_adapter() {
+        for intf in if_addrs::get_if_addrs().unwrap() {
+            if matches!(intf.addr, IfAddr::V4(_)) && !intf.is_loopback() {
+                assert!(windows_tunnels::knows(&intf.adapter_name), "{} ({})", intf.name, intf.adapter_name);
+            }
+        }
     }
 
     #[tokio::test]
