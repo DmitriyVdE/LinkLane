@@ -126,6 +126,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
           value={name}
           onChange={(e) => setName(e.target.value)}
           onBlur={saveName}
+          maxLength={64}
           onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
           className="ml-6 w-56 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm dark:border-gray-600 dark:bg-gray-800"
         />

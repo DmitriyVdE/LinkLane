@@ -33,6 +33,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shown code waits for the other device.
 const CODE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest device name, in bytes. mDNS carries it in a TXT entry of at most
+/// 255 bytes (with `name=`), so this leaves plenty of room.
+const MAX_NAME_BYTES: usize = 100;
 
 /// What the device service needs from the app.
 pub trait Hooks: Send + Sync + 'static {
@@ -208,20 +211,20 @@ impl Service {
 
     /// This device's name as others see it.
     pub fn name(&self) -> String {
-        self.store
-            .lock()
-            .unwrap()
-            .name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(crate::platform::computer_name)
+        let chosen = self.store.lock().unwrap().name.clone();
+        let name = clean_name(&chosen.unwrap_or_else(crate::platform::computer_name));
+        if name.is_empty() {
+            "LinkLane".into()
+        } else {
+            name
+        }
     }
 
     pub fn set_name(&self, name: &str) -> Result<(), String> {
-        let name = name.trim();
+        let name = clean_name(name);
         {
             let mut store = self.store.lock().unwrap();
-            store.name = (!name.is_empty()).then(|| name.to_string());
+            store.name = (!name.is_empty()).then_some(name);
             self.save(&store)?;
         }
         if let Some(d) = self.discovery.lock().unwrap().as_mut() {
@@ -456,7 +459,7 @@ impl Service {
         let mut tls = Tls::from(tls);
 
         let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await?? {
-            Msg::Hello { v, name } if v == wire::VERSION => name,
+            Msg::Hello { v, name } if v == wire::VERSION => clean_name(&name),
             Msg::Hello { .. } => {
                 return reply_error(&mut tls, "Update LinkLane on both devices to the same version.").await;
             }
@@ -515,6 +518,42 @@ impl Service {
         self.hooks.changed();
         Ok(())
     }
+}
+
+/// A device name fit to show and announce: without control or bidi
+/// characters (which could make it look like another text), with single
+/// spaces, at most `MAX_NAME_BYTES` long. Names from other devices go through
+/// it too.
+pub(crate) fn clean_name(raw: &str) -> String {
+    let mut name = String::new();
+    for word in raw
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .map(|w| w.chars().filter(|c| !is_hidden_char(*c)).collect::<String>())
+        .filter(|w| !w.is_empty())
+    {
+        let sep = if name.is_empty() { "" } else { " " };
+        if name.len() + sep.len() + word.len() > MAX_NAME_BYTES {
+            // Cut the last word at a character boundary.
+            let room = MAX_NAME_BYTES.saturating_sub(name.len() + sep.len());
+            let cut = (0..=room.min(word.len())).rev().find(|i| word.is_char_boundary(*i)).unwrap_or(0);
+            if cut > 0 {
+                name.push_str(sep);
+                name.push_str(&word[..cut]);
+            }
+            break;
+        }
+        name.push_str(sep);
+        name.push_str(&word);
+    }
+    name
+}
+
+/// Bidi controls and invisible characters that have no place in a name.
+fn is_hidden_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
 }
 
 fn is_web_url(url: &str) -> bool {

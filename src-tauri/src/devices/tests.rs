@@ -172,3 +172,24 @@ async fn listens_on_the_chosen_port_or_a_free_one() {
 
     assert!(d.service.set_port(Some(80)).is_err());
 }
+
+#[test]
+fn cleans_device_names() {
+    assert_eq!(clean_name("  Mac\u{202E}Book \n Pro\t "), "MacBook Pro");
+    assert_eq!(clean_name("a\u{0007}b"), "a b");
+    let long = clean_name(&"\u{e9}".repeat(200));
+    assert!(long.len() <= MAX_NAME_BYTES && long.len() >= MAX_NAME_BYTES - 1, "{}", long.len());
+    assert!(long.chars().all(|c| c == '\u{e9}'));
+    assert_eq!(clean_name("\u{2066}\u{2069}"), "");
+}
+
+#[tokio::test]
+async fn caps_and_cleans_names_from_other_devices() {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    // What a modified LinkLane could send in its hello.
+    a.service.store.lock().unwrap().name = Some(format!("Evil\u{202E}{}", "x".repeat(500)));
+    introduce(&a, &b);
+    link(&a, &b).await;
+    let seen = b.service.view().linked[0].name.clone();
+    assert!(seen.starts_with("Evilx") && seen.len() == MAX_NAME_BYTES, "{seen}");
+}

@@ -46,7 +46,8 @@ impl Discovery {
                         if id == service.my_id() {
                             continue;
                         }
-                        let name = found.get_property_val_str("name").unwrap_or(id).to_string();
+                        // Unauthenticated: only shown for devices not linked yet.
+                        let name = super::clean_name(found.get_property_val_str("name").unwrap_or_default());
                         let mut addrs: Vec<_> = found.get_addresses_v4().into_iter().collect();
                         addrs.sort();
                         service.set_peer(
@@ -74,11 +75,10 @@ impl Discovery {
         self.announce(id, name)
     }
 
-    /// (Re)announces this device, e.g. after a rename.
+    /// (Re)announces this device, e.g. after a rename. The new record is
+    /// built before the old one is withdrawn, so a record mDNS refuses leaves
+    /// the old one up.
     pub fn announce(&mut self, id: &str, name: &str) -> Result<(), mdns_sd::Error> {
-        if let Some(old) = self.fullname.take() {
-            self.daemon.unregister(&old).ok();
-        }
         let short = &id[..16];
         let properties = HashMap::from([
             ("id".to_string(), id.to_string()),
@@ -94,6 +94,9 @@ impl Discovery {
             properties,
         )?
         .enable_addr_auto();
+        if let Some(old) = self.fullname.take() {
+            self.daemon.unregister(&old).ok();
+        }
         self.fullname = Some(info.get_fullname().to_string());
         self.daemon.register(info)
     }
