@@ -277,3 +277,13 @@ fn closed_port() -> u16 {
     let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     l.local_addr().unwrap().port()
 }
+
+#[test]
+fn turns_network_errors_into_sentences() {
+    let said = io::Error::other(wire::PeerSaid("The code didn't match.".into()));
+    assert_eq!(friendly(&said), "The code didn't match.");
+    let pipe = io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe (os error 32)");
+    assert_eq!(friendly(&pipe), "The connection was cut off.");
+    let tls = io::Error::new(io::ErrorKind::InvalidData, rustls::Error::DecryptError);
+    assert!(friendly(&tls).starts_with("The secure connection failed."));
+}

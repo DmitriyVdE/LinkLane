@@ -52,7 +52,7 @@ fn wrong_code() -> io::Error {
 
 fn unexpected(msg: Msg) -> io::Error {
     match msg {
-        Msg::Error { message } => io::Error::other(message),
+        Msg::Error { message } => io::Error::other(super::wire::PeerSaid(message)),
         other => io::Error::new(io::ErrorKind::InvalidData, format!("unexpected {other:?}")),
     }
 }

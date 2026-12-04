@@ -37,6 +37,7 @@ const CODE_TIMEOUT: Duration = Duration::from_secs(120);
 /// so made-up mDNS records can't hold up a send for long.
 const MAX_DIAL_ADDRS: usize = 4;
 const DIAL_BUDGET: Duration = Duration::from_secs(8);
+const NO_ANSWER: &str = "It didn't answer in time.";
 const OTHER_VERSION: &str = "Update LinkLane on both devices to the same version.";
 /// Longest device name, in bytes. mDNS carries it in a TXT entry of at most
 /// 255 bytes (with `name=`), so this leaves plenty of room.
@@ -357,18 +358,18 @@ impl Service {
                 Ok(tcp) => tcp,
                 Err(e) => {
                     log::debug!("devices: {addr} via {:?}: {e}", via.map(|v| v.name));
-                    last_error = format!("Couldn't reach it ({e}).");
+                    last_error = format!("Couldn't reach it. {}", friendly(&e));
                     continue;
                 }
             };
             let tls = match timeout(STEP_TIMEOUT.min(left), self.connector.connect(wire::server_name(), tcp)).await {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(e)) => {
-                    last_error = format!("Secure connection failed ({e}).");
+                    last_error = friendly(&e);
                     continue;
                 }
                 Err(_) => {
-                    last_error = "Secure connection timed out.".into();
+                    last_error = NO_ANSWER.into();
                     continue;
                 }
             };
@@ -380,14 +381,14 @@ impl Service {
             let mut tls = Tls::from(tls);
             send(&mut tls, &Msg::Hello { v: wire::VERSION, name: self.name() })
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| friendly(&e))?;
             let name = match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
                 Ok(Ok(Msg::Hello { v, name })) if v == wire::VERSION => clean_name(&name),
                 Ok(Ok(Msg::Hello { .. })) => return Err(OTHER_VERSION.into()),
                 Ok(Ok(Msg::Error { message })) => return Err(message),
                 Ok(Ok(_)) => return Err("Unexpected answer.".into()),
-                Ok(Err(e)) => return Err(e.to_string()),
-                Err(_) => return Err("No answer.".into()),
+                Ok(Err(e)) => return Err(friendly(&e)),
+                Err(_) => return Err(NO_ANSWER.into()),
             };
             self.last_good.lock().unwrap().insert(id.to_string(), addr);
             self.update_linked_name(id, &name);
@@ -426,7 +427,7 @@ impl Service {
         let (mut tls, name) = self.connect(id).await?;
         send(&mut tls, &Msg::OpenLink { url: url.as_str().to_string() })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| friendly(&e))?;
         match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
             Ok(Ok(Msg::NotLinked)) => {
                 // It unlinked while this side was offline. The connection is
@@ -450,7 +451,7 @@ impl Service {
         let mut outgoing = self.outgoing.lock().await;
         *outgoing = None;
         let (mut tls, name) = self.connect(id).await?;
-        send(&mut tls, &Msg::PairStart).await.map_err(|e| e.to_string())?;
+        send(&mut tls, &Msg::PairStart).await.map_err(|e| friendly(&e))?;
         match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
             Ok(Ok(Msg::PairCodeShown)) => {
                 *outgoing = Some(Outgoing {
@@ -462,8 +463,8 @@ impl Service {
             }
             Ok(Ok(Msg::Error { message })) => Err(message),
             Ok(Ok(_)) => Err("Unexpected answer.".into()),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("No answer.".into()),
+            Ok(Err(e)) => Err(friendly(&e)),
+            Err(_) => Err(NO_ANSWER.into()),
         }
     }
 
@@ -480,8 +481,8 @@ impl Service {
             pairing::initiate(&mut out.stream, code, &self.me.id, &out.peer_id),
         )
         .await
-        .map_err(|_| "No answer.".to_string())?
-        .map_err(|e| format!("{e} Start linking again."))?;
+        .map_err(|_| format!("{NO_ANSWER} Start linking again."))?
+        .map_err(|e| format!("{} Start linking again.", friendly(&e)))?;
 
         let mut store = self.store.lock().unwrap();
         store.link(&out.peer_id, &out.peer_name);
@@ -648,6 +649,33 @@ fn web_url(url: &str) -> Option<url::Url> {
     url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
 }
 
+/// What to tell the user about a failed network step. The raw error goes to
+/// the log; the user gets a sentence.
+fn friendly(e: &io::Error) -> String {
+    use io::ErrorKind::*;
+    log::debug!("devices: {e:?}");
+    if let Some(said) = e.get_ref().and_then(|inner| inner.downcast_ref::<wire::PeerSaid>()) {
+        return said.0.clone();
+    }
+    if e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) {
+        return "The secure connection failed. Try again, or link the devices again.".into();
+    }
+    match e.kind() {
+        // Our own messages, e.g. a wrong code.
+        PermissionDenied => e.to_string(),
+        TimedOut | WouldBlock => NO_ANSWER.into(),
+        ConnectionRefused => "It refused the connection. Check that LinkLane is running on it.".into(),
+        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | NotConnected => {
+            "The connection was cut off.".into()
+        }
+        HostUnreachable | NetworkUnreachable | AddrNotAvailable | NetworkDown => {
+            "It can't be reached from this network.".into()
+        }
+        InvalidData => "It sent something this LinkLane doesn't understand. Update LinkLane on both devices.".into(),
+        _ => "Something went wrong on the network.".into(),
+    }
+}
+
 async fn answer(tls: &mut Tls) -> Result<(), String> {
     answer_from(timeout(STEP_TIMEOUT, recv(tls)).await)
 }
@@ -657,8 +685,8 @@ fn answer_from(received: Result<io::Result<Msg>, tokio::time::error::Elapsed>) -
         Ok(Ok(Msg::Ok)) => Ok(()),
         Ok(Ok(Msg::Error { message })) => Err(message),
         Ok(Ok(_)) => Err("Unexpected answer.".into()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("No answer.".into()),
+        Ok(Err(e)) => Err(friendly(&e)),
+        Err(_) => Err(NO_ANSWER.into()),
     }
 }
 

@@ -47,6 +47,18 @@ pub enum Msg {
     PairConfirm { mac: String },
 }
 
+/// An error message the other device sent, passed on to the user as is.
+#[derive(Debug)]
+pub struct PeerSaid(pub String);
+
+impl std::fmt::Display for PeerSaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PeerSaid {}
+
 pub async fn send<S: AsyncWrite + Unpin>(stream: &mut S, msg: &Msg) -> io::Result<()> {
     let body = serde_json::to_vec(msg).map_err(io::Error::other)?;
     if body.len() > MAX_LEN {
