@@ -137,6 +137,7 @@ pub fn run() {
             ) {
                 Ok(service) => {
                     service.start();
+                    app.resources_table().add(devices::ShutdownGuard(service.clone()));
                     app.manage(service);
                 }
                 Err(e) => log::warn!("devices: not started: {e}"),
@@ -154,8 +155,17 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Say goodbye on the network, so other devices drop this one at
+            // once (also before an update restarts LinkLane).
+            if let tauri::RunEvent::Exit = event {
+                if let Some(service) = app.try_state::<std::sync::Arc<devices::Service>>() {
+                    service.shutdown();
+                }
+            }
+        });
 }
 
 pub(crate) fn handle_incoming_url(app: &tauri::AppHandle, url: &str) {

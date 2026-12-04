@@ -39,7 +39,7 @@ async fn device(name: &str) -> Device {
     service.set_name(name).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(service.clone().serve(listener));
+    tokio::spawn(Service::serve(Arc::downgrade(&service), listener));
     Device { service, hooks, port, dir }
 }
 
@@ -305,4 +305,15 @@ async fn drops_connections_over_the_limit() {
     drop(idle);
     assert!(eventually(|| b.service.handlers.available_permits() == MAX_CONNECTIONS).await);
     a.service.send_link(b.service.my_id(), "https://example.com").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_running_listener_doesnt_keep_the_service_alive() {
+    let d = device("Mac").await;
+    d.service.store.lock().unwrap().port = Some(0); // any free port
+    d.service.listen();
+    assert!(eventually(|| d.service.listening_port.lock().unwrap().is_some()).await);
+    let weak = Arc::downgrade(&d.service);
+    drop(d);
+    assert!(eventually(|| weak.strong_count() == 0).await);
 }

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -161,6 +161,18 @@ impl Service {
         self.listen();
     }
 
+    /// Stops listening and withdraws this device from mDNS, so others see
+    /// it go at once instead of after the record expires. For quitting and
+    /// restarting; safe to call more than once.
+    pub fn shutdown(&self) {
+        if let Some(listener) = self.listener.lock().unwrap().take() {
+            listener.abort();
+        }
+        if let Some(discovery) = self.discovery.lock().unwrap().take() {
+            discovery.shutdown();
+        }
+    }
+
     /// The port chosen in Preferences, or the default.
     pub fn port(&self) -> u16 {
         self.store.lock().unwrap().port.unwrap_or(DEFAULT_PORT)
@@ -189,8 +201,7 @@ impl Service {
         if let Some(old) = self.listener.lock().unwrap().take() {
             old.abort();
         }
-        let service = self.clone();
-        let task = tauri::async_runtime::spawn(async move { service.run_listeners().await });
+        let task = tauri::async_runtime::spawn(Self::run_listeners(Arc::downgrade(self)));
         *self.listener.lock().unwrap() = Some(task);
     }
 
@@ -211,10 +222,13 @@ impl Service {
     /// Listens on every local-network address (not on all addresses, so
     /// nothing gets in over a VPN tunnel), and starts over when the
     /// addresses change, e.g. on another Wi-Fi network.
-    async fn run_listeners(self: Arc<Self>) {
+    async fn run_listeners(service: Weak<Self>) {
         loop {
-            let addrs = self.listen_addrs();
-            let listeners = self.bind_all(&addrs);
+            let Some(this) = service.upgrade() else {
+                return;
+            };
+            let addrs = this.listen_addrs();
+            let listeners = this.bind_all(&addrs);
             let port = listeners.first().and_then(|l| l.local_addr().ok()).map(|a| a.port());
             let problem = if addrs.is_empty() {
                 Some("This computer isn't on a local network.")
@@ -223,13 +237,14 @@ impl Service {
             } else {
                 None
             };
-            self.listening(port, problem);
+            this.listening(port, problem);
+            drop(this);
 
             // Dropping the set stops these listeners (not the connections
             // they handed on).
             let mut serving = tokio::task::JoinSet::new();
             for listener in listeners {
-                serving.spawn(self.clone().serve(listener));
+                serving.spawn(Self::serve(service.clone(), listener));
             }
             let key = |addrs: &[net::LanAddr]| {
                 let mut key: Vec<_> = addrs.iter().map(|a| (a.ip, a.index)).collect();
@@ -238,7 +253,10 @@ impl Service {
             };
             loop {
                 tokio::time::sleep(ADDR_CHECK_INTERVAL).await;
-                if key(&self.listen_addrs()) != key(&addrs) {
+                let Some(this) = service.upgrade() else {
+                    return;
+                };
+                if key(&this.listen_addrs()) != key(&addrs) {
                     log::info!("devices: the network changed, listening again");
                     break;
                 }
@@ -602,7 +620,9 @@ impl Service {
 
     // ---- Incoming ----
 
-    async fn serve(self: Arc<Self>, listener: TcpListener) {
+    /// Hands each connection on `listener` to `handle`. Holds the service
+    /// weakly, so a running listener doesn't keep it alive.
+    async fn serve(service: Weak<Self>, listener: TcpListener) {
         let mut backoff = ACCEPT_BACKOFF_MIN;
         loop {
             let (tcp, from) = match listener.accept().await {
@@ -618,11 +638,13 @@ impl Service {
                     continue;
                 }
             };
-            let Ok(permit) = self.handlers.clone().try_acquire_owned() else {
+            let Some(service) = service.upgrade() else {
+                return;
+            };
+            let Ok(permit) = service.handlers.clone().try_acquire_owned() else {
                 log::debug!("devices: too many connections, dropping the one from {from}");
                 continue;
             };
-            let service = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 match timeout(CONNECTION_TIMEOUT, service.handle(tcp)).await {
@@ -801,6 +823,26 @@ fn answer_from(received: Result<io::Result<Msg>, tokio::time::error::Elapsed>) -
 
 async fn reply_error(tls: &mut Tls, message: &str) -> io::Result<()> {
     send(tls, &Msg::Error { message: message.into() }).await
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Withdraws the device from mDNS when Tauri cleans up before quitting,
+/// which also happens right before the Windows updater ends the process
+/// without a `RunEvent::Exit`. Kept in the app's resource table, which that
+/// cleanup empties.
+pub struct ShutdownGuard(pub Arc<Service>);
+
+impl tauri::Resource for ShutdownGuard {}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
 }
 
 #[cfg(test)]

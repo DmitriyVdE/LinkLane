@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceEvent, ServiceInfo};
 
@@ -16,6 +17,7 @@ pub struct Discovery {
     daemon: ServiceDaemon,
     fullname: Option<String>,
     port: u16,
+    stopped: bool,
 }
 
 impl Discovery {
@@ -28,6 +30,7 @@ impl Discovery {
             daemon,
             fullname: None,
             port,
+            stopped: false,
         };
         discovery.announce(service.my_id(), &service.name())?;
 
@@ -102,11 +105,31 @@ impl Discovery {
     }
 }
 
+impl Discovery {
+    /// Withdraws this device (mDNS goodbye) and stops the daemon, waiting
+    /// briefly for both so it happens before a quit.
+    pub fn shutdown(mut self) {
+        self.withdraw();
+    }
+
+    fn withdraw(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
+        let wait = Duration::from_millis(500);
+        if let Some(fullname) = self.fullname.take() {
+            if let Ok(done) = self.daemon.unregister(&fullname) {
+                done.recv_timeout(wait).ok();
+            }
+        }
+        if let Ok(done) = self.daemon.shutdown() {
+            done.recv_timeout(wait).ok();
+        }
+    }
+}
+
 impl Drop for Discovery {
     fn drop(&mut self) {
-        if let Some(fullname) = &self.fullname {
-            self.daemon.unregister(fullname).ok();
-        }
-        self.daemon.shutdown().ok();
+        self.withdraw();
     }
 }
