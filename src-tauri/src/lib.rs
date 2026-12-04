@@ -20,6 +20,16 @@ use tauri_plugin_deep_link::DeepLinkExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // When this is the second LinkLane, it hands its arguments to the running
+    // one and exits (see below). Windows lets the process that was just
+    // started take the foreground, not the running LinkLane; this passes that
+    // right on, so the picker or Preferences can come to the front.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        AllowSetForegroundWindow(ASFW_ANY).ok();
+    }
+
     let settings = settings::load_settings();
     let app_state = AppState::new(settings);
 
