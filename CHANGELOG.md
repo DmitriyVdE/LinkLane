@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Devices: turn on Allow linking on one, click Link on the other and type
   the 6-digit code. Linked computers that are online then show up in the
   picker under your browsers. Links go over TLS between the two computers
-  only, and LinkLane only uses the network for this while a computer is
+  only, are taken from private networks only (not over VPN tunnels), and
+  LinkLane only uses the network for this while a computer is
   linked (or an unlink still has to reach one that was offline) or the
   Devices tab is open.
 

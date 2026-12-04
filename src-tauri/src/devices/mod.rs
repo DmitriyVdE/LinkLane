@@ -1148,16 +1148,28 @@ impl Service {
         net::lan_addrs()
     }
 
+    /// This computer's adapters (tests can set the local-network ones).
+    fn adapters(&self) -> net::Adapters {
+        if self.testing {
+            if let Some(lan) = self.test_addrs.lock().unwrap().clone() {
+                return net::Adapters { lan, skipped: Vec::new() };
+            }
+        }
+        net::adapters()
+    }
+
     /// Whether a connection from `remote` that came in on `local` (our
-    /// side) may be handled: it must have come in on a local-network
-    /// address, from that network. The listeners only take local-network
-    /// addresses, but an address can move to another adapter after it was
-    /// bound, and macOS may not apply a listener's adapter binding to
-    /// incoming connections; checking the sender's subnet works everywhere.
+    /// side) may be handled (see `net::accepts`): only on a local-network
+    /// address, and not from a tunnel's network or the internet. The
+    /// listeners only take local-network addresses, but an address can move
+    /// to another adapter after it was bound, and macOS may not apply a
+    /// listener's adapter binding to incoming connections; checking the
+    /// sender's address works everywhere. Loopback only in tests.
     fn accepts(&self, local: SocketAddr, remote: SocketAddr) -> bool {
         let loopback_ok = self.allow_loopback.load(std::sync::atomic::Ordering::Relaxed);
+        let adapters = self.adapters();
         (loopback_ok && local.ip().is_loopback() && remote.ip().is_loopback())
-            || net::accepts(local.ip(), remote.ip(), &self.lan_addrs())
+            || net::accepts(local.ip(), remote.ip(), &adapters.lan, &adapters.skipped)
     }
 
     async fn handle(self: &Arc<Self>, tcp: TcpStream) -> io::Result<()> {

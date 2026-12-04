@@ -693,7 +693,8 @@ async fn drops_connections_that_dont_come_from_the_local_network() {
 }
 
 /// A connection that comes in on a local-network address but from another
-/// network (over a tunnel, say) is dropped. (macOS has no 127.0.0.2.)
+/// network that isn't private (here 127.0.0.2, outside B's 127.0.0.1/32) is
+/// dropped. (macOS has no 127.0.0.2.)
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn drops_connections_from_another_network() {

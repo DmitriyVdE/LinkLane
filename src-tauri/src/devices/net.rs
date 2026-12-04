@@ -40,14 +40,15 @@ pub fn is_tunnel_name(name: &str) -> bool {
 /// Whether LinkLane uses this adapter address for linked devices: IPv4, not
 /// loopback, not a tunnel.
 pub fn is_lan_interface(intf: &Interface) -> bool {
+    if !matches!(intf.addr, IfAddr::V4(_)) || intf.is_loopback() || intf.is_p2p() || is_tunnel_name(&intf.name) {
+        return false;
+    }
+    // Last, as it may have to ask Windows for its adapter list.
     #[cfg(windows)]
     if windows_tunnels::is_tunnel(&intf.adapter_name) {
         return false;
     }
-    matches!(intf.addr, IfAddr::V4(_))
-        && !intf.is_loopback()
-        && !intf.is_p2p()
-        && !is_tunnel_name(&intf.name)
+    true
 }
 
 /// Descriptions of Windows VPN and virtual adapters whose type says
@@ -156,20 +157,39 @@ mod windows_tunnels {
 
 /// The local-network addresses of this computer right now.
 pub fn lan_addrs() -> Vec<LanAddr> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(is_lan_interface)
-        .filter_map(|intf| match intf.addr {
-            IfAddr::V4(v4) => Some(LanAddr {
-                name: intf.name,
-                ip: v4.ip,
-                netmask: v4.netmask,
-                index: intf.index,
-            }),
-            IfAddr::V6(_) => None,
-        })
-        .collect()
+    adapters().lan
+}
+
+/// This computer's IPv4 adapter addresses (not loopback), split into the
+/// local network and the ones skipped as tunnels, VPNs or virtual adapters.
+#[derive(Debug, Default)]
+pub struct Adapters {
+    pub lan: Vec<LanAddr>,
+    pub skipped: Vec<LanAddr>,
+}
+
+pub fn adapters() -> Adapters {
+    let mut found = Adapters::default();
+    for intf in if_addrs::get_if_addrs().unwrap_or_default() {
+        let IfAddr::V4(v4) = &intf.addr else {
+            continue;
+        };
+        if intf.is_loopback() {
+            continue;
+        }
+        let addr = LanAddr {
+            name: intf.name.clone(),
+            ip: v4.ip,
+            netmask: v4.netmask,
+            index: intf.index,
+        };
+        if is_lan_interface(&intf) {
+            found.lan.push(addr);
+        } else {
+            found.skipped.push(addr);
+        }
+    }
+    found
 }
 
 fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
@@ -248,14 +268,26 @@ pub fn dial_plan_records(
 }
 
 /// Whether a connection from `remote` that came in on `local` (our side of
-/// it) arrived over a local-network adapter, from that adapter's subnet.
-/// Connections over a VPN tunnel, or routed in from elsewhere, are dropped.
-pub fn accepts(local: IpAddr, remote: IpAddr, lan: &[LanAddr]) -> bool {
+/// it) may be handled. It must have come in on a local-network adapter's
+/// address, and come from that adapter's subnet or from another private
+/// network (10/8, 172.16/12, 192.168/16, or link-local 169.254/16), so a
+/// peer on another subnet routed over the LAN gets in. Refused: public
+/// addresses and 100.64/10 (CGNAT, which Tailscale uses), and any address on
+/// the subnet of an adapter skipped as a tunnel or VPN (`skipped`), which
+/// covers a VPN that uses private addresses, also on macOS, where a
+/// connection over a tunnel can arrive on the LAN address.
+pub fn accepts(local: IpAddr, remote: IpAddr, lan: &[LanAddr], skipped: &[LanAddr]) -> bool {
     let (Some(local), Some(remote)) = (v4(local), v4(remote)) else {
         return false;
     };
-    lan.iter()
-        .any(|l| l.ip == local && same_subnet(remote, l.ip, l.netmask))
+    let Some(adapter) = lan.iter().find(|l| l.ip == local) else {
+        return false;
+    };
+    if same_subnet(remote, adapter.ip, adapter.netmask) {
+        return true;
+    }
+    (remote.is_private() || remote.is_link_local())
+        && !skipped.iter().any(|s| same_subnet(remote, s.ip, s.netmask))
 }
 
 /// Listens on `lan`'s address only. On macOS the socket is also bound to the
@@ -412,16 +444,28 @@ mod tests {
             lan("en0", [192, 168, 1, 20], [255, 255, 255, 0]),
             lan("en7", [10, 0, 0, 5], [255, 255, 0, 0]),
         ];
+        // A VPN using private addresses, and one using CGNAT (Tailscale).
+        let skipped = [lan("utun4", [10, 8, 0, 2], [255, 255, 255, 0]), lan("utun5", [100, 70, 1, 2], [255, 192, 0, 0])];
         let from = |ip: [u8; 4]| IpAddr::from(ip);
-        assert!(accepts(from([192, 168, 1, 20]), from([192, 168, 1, 30]), &lans));
-        assert!(!accepts(from([10, 5, 0, 2]), from([10, 5, 0, 1]), &lans)); // a VPN tunnel
-        // On the Wi-Fi address, but from elsewhere (over a tunnel, or from
-        // the Ethernet network).
-        assert!(!accepts(from([192, 168, 1, 20]), from([172, 16, 0, 9]), &lans));
-        assert!(!accepts(from([192, 168, 1, 20]), from([10, 0, 3, 4]), &lans));
-        assert!(accepts(from([10, 0, 0, 5]), from([10, 0, 3, 4]), &lans));
+        let ok = |local: [u8; 4], remote: [u8; 4]| accepts(from(local), from(remote), &lans, &skipped);
+        // Same subnet.
+        assert!(ok([192, 168, 1, 20], [192, 168, 1, 30]));
+        assert!(ok([10, 0, 0, 5], [10, 0, 3, 4]));
+        // Routed in from another private network (another VLAN, say).
+        assert!(ok([192, 168, 1, 20], [192, 168, 7, 9]));
+        assert!(ok([192, 168, 1, 20], [172, 16, 0, 9]));
+        assert!(ok([192, 168, 1, 20], [169, 254, 3, 4]));
+        // Not on a LAN address of ours (a tunnel's own address).
+        assert!(!ok([10, 8, 0, 2], [10, 8, 0, 1]));
+        assert!(!ok([10, 9, 0, 2], [192, 168, 1, 30]));
+        // From a tunnel's network, though on the LAN address.
+        assert!(!ok([192, 168, 1, 20], [10, 8, 0, 1]));
+        // Public, and CGNAT (Tailscale), even without that adapter here.
+        assert!(!ok([192, 168, 1, 20], [8, 8, 8, 8]));
+        assert!(!ok([192, 168, 1, 20], [100, 70, 3, 4]));
+        assert!(!accepts(from([192, 168, 1, 20]), from([100, 64, 0, 1]), &lans, &[]));
         let mapped = |ip: [u8; 4]| IpAddr::from(Ipv4Addr::from(ip).to_ipv6_mapped());
-        assert!(accepts(mapped([192, 168, 1, 20]), mapped([192, 168, 1, 30]), &lans));
-        assert!(!accepts(mapped([192, 168, 1, 20]), mapped([172, 16, 0, 9]), &lans));
+        assert!(accepts(mapped([192, 168, 1, 20]), mapped([192, 168, 1, 30]), &lans, &skipped));
+        assert!(!accepts(mapped([192, 168, 1, 20]), mapped([10, 8, 0, 1]), &lans, &skipped));
     }
 }
