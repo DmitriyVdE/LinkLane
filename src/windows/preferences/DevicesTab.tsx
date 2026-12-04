@@ -311,9 +311,11 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
         )}
         {devices.nearby.length === 0 ? (
           <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
-            None found. Both computers need LinkLane running on the same network.
+            None found. The other computer shows up while LinkLane runs on it with Devices open, on the same network.
             {" "}With a VPN on, allow local network access in the VPN app (for NordVPN: “Allow LAN discovery”).
-            {!isMac && " On Windows, the network has to be set to Private."}
+            {isMac
+              ? " Check that LinkLane may use the local network: System Settings › Privacy & Security › Local Network › LinkLane."
+              : " Check that Windows Firewall lets LinkLane in on this network: Windows Security › Firewall & network protection › Allow an app through firewall › LinkLane (Private or Public, whichever this network is)."}
           </p>
         ) : (
           <ul className="mt-3 space-y-2">
