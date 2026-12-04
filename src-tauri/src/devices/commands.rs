@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::{DevicesView, Hooks, Service};
+
+/// Why linked devices didn't start, for the Devices tab.
+pub struct StartError(pub String);
 
 /// Connects the device service to the app's windows.
 pub struct AppHooks(pub AppHandle);
@@ -37,8 +40,14 @@ impl Hooks for AppHooks {
 }
 
 #[tauri::command]
-pub fn get_devices(service: State<'_, Arc<Service>>) -> DevicesView {
-    service.view()
+pub fn get_devices(app: AppHandle) -> Result<DevicesView, String> {
+    match app.try_state::<Arc<Service>>() {
+        Some(service) => Ok(service.view()),
+        None => Err(app
+            .try_state::<StartError>()
+            .map(|e| e.0.clone())
+            .unwrap_or_else(|| "Linked devices didn't start.".into())),
+    }
 }
 
 #[tauri::command]

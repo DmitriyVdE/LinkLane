@@ -56,17 +56,20 @@ pub fn load_or_create(dir: &Path) -> io::Result<Identity> {
 }
 
 /// `load_or_create` on the computer with the id `machine`. A key or
-/// certificate that is missing, unreadable or doesn't fit the other one is
+/// certificate that is missing, damaged or doesn't fit the other one is
 /// moved aside (`*.bad`) and a new identity is made: linked devices then have
 /// to link again, but the feature keeps working. Files that came from
 /// another computer (Migration Assistant, a copied profile) are moved aside
-/// too, so two computers never share one identity.
+/// too, so two computers never share one identity. A file that is there but
+/// can't be read (no permission, or another program holds it) is an error
+/// instead: replacing it would unlink every device for a passing problem.
 pub fn load_or_create_on(dir: &Path, machine: Option<&str>) -> io::Result<Identity> {
     let cert_path = dir.join(CERT_FILE);
     let key_path = dir.join(KEY_FILE);
     let machine_path = dir.join(MACHINE_FILE);
     let machine = machine.map(|m| hex::encode(Sha256::digest(m.as_bytes())));
-    let recorded = fs::read_to_string(&machine_path).ok();
+    // Not text: damaged, so it doesn't match either.
+    let recorded = read_if_there(&machine_path)?.map(|b| String::from_utf8_lossy(&b).into_owned());
     let moved = match (&machine, &recorded) {
         (Some(now), Some(then)) => now != then.trim(),
         _ => false,
@@ -79,7 +82,7 @@ pub fn load_or_create_on(dir: &Path, machine: Option<&str>) -> io::Result<Identi
                 move_aside_as(path, "from-another-computer");
             }
         }
-    } else if let (Ok(cert), Ok(key)) = (fs::read(&cert_path), fs::read(&key_path)) {
+    } else if let (Some(cert), Some(key)) = (read_if_there(&cert_path)?, read_if_there(&key_path)?) {
         let identity = Identity::from_der(cert, key);
         if super::wire::server_config(&identity).is_ok() {
             if let (Some(machine), None) = (&machine, &recorded) {
@@ -113,6 +116,27 @@ impl Identity {
             id: device_id(&cert),
             cert: CertificateDer::from(cert),
             key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+        }
+    }
+}
+
+/// Reads a file; `None` if it isn't there. A read that fails is tried a few
+/// more times (another program, such as a virus scanner, may hold the file
+/// for a moment) and then is an error that names the file.
+fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut tries = 0;
+    loop {
+        match fs::read(path) {
+            Ok(data) => return Ok(Some(data)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) if tries < 3 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                log::warn!("devices: can't read {}: {e}", path.display());
+                return Err(io::Error::new(e.kind(), format!("Couldn't read {}: {e}", path.display())));
+            }
         }
     }
 }
@@ -188,24 +212,24 @@ pub struct Store {
 }
 
 impl Store {
-    /// Reads `devices.json`. A file that can't be parsed is moved aside
-    /// (`devices.json.bad`) rather than silently replaced by the next save.
-    pub fn load(dir: &Path) -> Store {
+    /// Reads `devices.json`. A file that is damaged (not text, or not the
+    /// expected JSON) is moved aside (`devices.json.bad`) rather than
+    /// silently replaced by the next save. One that can't be read at all is
+    /// an error, so nothing saves over it.
+    pub fn load(dir: &Path) -> io::Result<Store> {
         let path = dir.join(STORE_FILE);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Store::default(),
-            Err(e) => {
-                log::warn!("devices: can't read {}: {e}", path.display());
-                return Store::default();
-            }
+        let Some(data) = read_if_there(&path)? else {
+            return Ok(Store::default());
         };
-        match serde_json::from_str(&text) {
-            Ok(store) => store,
+        let parsed = std::str::from_utf8(&data)
+            .map_err(|e| e.to_string())
+            .and_then(|text| serde_json::from_str(text).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(store) => Ok(store),
             Err(e) => {
                 log::warn!("devices: {} is damaged ({e}), starting with no linked devices", path.display());
                 move_aside(&path);
-                Store::default()
+                Ok(Store::default())
             }
         }
     }
@@ -293,7 +317,7 @@ mod tests {
         // old computer's.
         let second = load_or_create_on(&dir, Some("mac-2")).unwrap();
         assert_ne!(second.id, first.id);
-        assert!(Store::load(&dir).linked.is_empty());
+        assert!(Store::load(&dir).unwrap().linked.is_empty());
         assert!(dir.join("devices.json.from-another-computer").exists());
         assert_eq!(load_or_create_on(&dir, Some("mac-2")).unwrap().id, second.id);
         fs::remove_dir_all(&dir).ok();
@@ -305,7 +329,7 @@ mod tests {
         let mut store = Store::default();
         store.link("a", "Mac");
         store.save(&dir).unwrap();
-        assert_eq!(Store::load(&dir).linked, store.linked);
+        assert_eq!(Store::load(&dir).unwrap().linked, store.linked);
         assert!(!dir.join("devices.json.tmp").exists());
         fs::remove_dir_all(&dir).ok();
     }
@@ -315,9 +339,40 @@ mod tests {
         let dir = temp_dir("damaged-store");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(STORE_FILE), "{ not json").unwrap();
-        assert!(Store::load(&dir).linked.is_empty());
+        assert!(Store::load(&dir).unwrap().linked.is_empty());
         assert_eq!(fs::read_to_string(dir.join("devices.json.bad")).unwrap(), "{ not json");
         assert!(!dir.join(STORE_FILE).exists());
+
+        // Not even text.
+        fs::write(dir.join(STORE_FILE), [0xff, 0xfe, 0x00, 0x7b]).unwrap();
+        assert!(Store::load(&dir).unwrap().linked.is_empty());
+        assert_eq!(fs::read(dir.join("devices.json.bad")).unwrap(), [0xff, 0xfe, 0x00, 0x7b]);
+        assert!(!dir.join(STORE_FILE).exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file that is there but can't be read (here a folder in its place)
+    /// is an error, and nothing is moved aside or replaced.
+    #[test]
+    fn leaves_unreadable_files_alone() {
+        let dir = temp_dir("unreadable-store");
+        fs::create_dir_all(dir.join(STORE_FILE)).unwrap();
+        assert!(Store::load(&dir).is_err());
+        assert!(dir.join(STORE_FILE).is_dir());
+        fs::remove_dir_all(&dir).ok();
+
+        let dir = temp_dir("unreadable-key");
+        let first = load_or_create(&dir).unwrap();
+        let key = fs::read(dir.join(KEY_FILE)).unwrap();
+        fs::remove_file(dir.join(KEY_FILE)).unwrap();
+        fs::create_dir_all(dir.join(KEY_FILE)).unwrap();
+        assert!(load_or_create(&dir).is_err());
+        assert!(dir.join(KEY_FILE).is_dir());
+        assert!(!dir.join("device-cert.der.bad").exists());
+        // Readable again: the same identity.
+        fs::remove_dir_all(dir.join(KEY_FILE)).unwrap();
+        fs::write(dir.join(KEY_FILE), key).unwrap();
+        assert_eq!(load_or_create(&dir).unwrap().id, first.id);
         fs::remove_dir_all(&dir).ok();
     }
 

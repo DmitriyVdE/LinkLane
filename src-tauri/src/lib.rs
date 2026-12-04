@@ -143,7 +143,12 @@ pub fn run() {
                     app.resources_table().add(devices::ShutdownGuard(service.clone()));
                     app.manage(service);
                 }
-                Err(e) => log::warn!("devices: not started: {e}"),
+                Err(e) => {
+                    log::warn!("devices: not started: {e}");
+                    app.manage(devices::commands::StartError(format!(
+                        "Linked devices didn't start. {e}. Restart LinkLane to try again."
+                    )));
+                }
             }
 
             // Initial scan: populate installed apps + icons in background

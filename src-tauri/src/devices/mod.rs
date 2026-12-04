@@ -250,7 +250,7 @@ impl Service {
         let connector = TlsConnector::from(wire::client_config(&me).map_err(io::Error::other)?);
         let acceptor = TlsAcceptor::from(wire::server_config(&me).map_err(io::Error::other)?);
         Ok(Arc::new(Service {
-            store: Mutex::new(Store::load(&dir)),
+            store: Mutex::new(Store::load(&dir)?),
             me,
             dir,
             peers: Mutex::new(HashMap::new()),

@@ -133,7 +133,7 @@ async fn refuses_links_from_a_device_it_isnt_linked_with() {
     assert!(b.hooks.opened.lock().unwrap().is_empty());
     // a drops b, on disk too.
     assert!(a.service.view().linked.is_empty());
-    assert!(identity::Store::load(&a.dir).linked.is_empty());
+    assert!(identity::Store::load(&a.dir).unwrap().linked.is_empty());
 }
 
 #[tokio::test]
@@ -336,7 +336,7 @@ async fn mdns_cant_rename_a_linked_device() {
         },
     );
     assert_eq!(a.service.view().linked[0].name, "PC");
-    let on_disk = identity::Store::load(&a.dir);
+    let on_disk = identity::Store::load(&a.dir).unwrap();
     assert_eq!(on_disk.linked[0].name, "PC");
 
     // The real record still works next to the fake one.
@@ -568,7 +568,7 @@ async fn factory_reset_keeps_links() {
     introduce(&a, &b);
     link(&a, &b).await;
     a.service.reset_preferences().unwrap();
-    let store = identity::Store::load(&a.dir);
+    let store = identity::Store::load(&a.dir).unwrap();
     assert_eq!((store.name, store.port), (None, None));
     assert_eq!(store.linked.len(), 1);
     assert!(a.service.running());

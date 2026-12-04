@@ -6,13 +6,16 @@ import { useTauriEvent } from "./useTauriEvent";
 /** This device and the others on the network; refreshes when they change. */
 export function useDevices() {
   const [devices, setDevices] = useState<DevicesView | null>(null);
+  // Why linked devices didn't start, if they didn't.
+  const [problem, setProblem] = useState("");
 
   const fetchDevices = useCallback(async () => {
     try {
       setDevices(await invoke<DevicesView>("get_devices"));
-    } catch {
-      // Linked devices didn't start (e.g. no network access): show none.
+      setProblem("");
+    } catch (err) {
       setDevices(null);
+      setProblem(String(err));
     }
   }, []);
 
@@ -22,5 +25,5 @@ export function useDevices() {
 
   useTauriEvent("devices-changed", fetchDevices);
 
-  return { devices, refetch: fetchDevices };
+  return { devices, problem, refetch: fetchDevices };
 }

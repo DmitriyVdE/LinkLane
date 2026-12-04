@@ -17,7 +17,7 @@ const secondary = `${button} bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark
 const danger = `${button} bg-red-50 text-red-600 hover:bg-red-100 dark:bg-red-900/30 dark:text-red-400 dark:hover:bg-red-900/50`;
 
 export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | null }) {
-  const { devices } = useDevices();
+  const { devices, problem } = useDevices();
   const [name, setName] = useState("");
   const [port, setPort] = useState("");
   const [portError, setPortError] = useState("");
@@ -43,7 +43,7 @@ export default function DevicesTab({ incomingCode }: { incomingCode: LinkCode | 
   if (!devices) {
     return (
       <p className="text-sm text-gray-500 dark:text-gray-400">
-        Linked devices aren't available. Check that LinkLane may use the network.
+        {problem || "Linked devices aren't available."}
       </p>
     );
   }
