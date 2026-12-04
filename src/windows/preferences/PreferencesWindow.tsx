@@ -47,17 +47,29 @@ export default function PreferencesWindow() {
   useTauriEvent<null>("preferences-shown", onShown);
   useEffect(() => {
     const win = getCurrentWebviewWindow();
-    win.isVisible().then(setShown).catch(() => { });
+    // Set when this effect is cleaned up before the listener is in place,
+    // which then removes it at once instead of leaking it.
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
+    win
+      .isVisible()
+      .then((visible) => {
+        if (!cancelled) setShown(visible);
+      })
+      .catch(() => { });
     win
       .onFocusChanged(({ payload: focused }) => {
         if (focused) setShown(true);
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => { });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
   const devicesTabOpen = activeTab === "devices" && shown;
   useEffect(() => {
