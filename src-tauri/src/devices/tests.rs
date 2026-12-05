@@ -323,9 +323,10 @@ async fn keeps_its_port_when_the_network_changes() {
     assert!(eventually(|| listening() == Some(port)).await);
 
     // The same address on another adapter: the old listener is closed
-    // before the new one binds the port.
-    for index in [1, 2] {
-        *d.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 1], Some(index), 8)]);
+    // before the new one binds the port. Only lo0 (1) or no index: macOS binds
+    // to the index (IP_BOUND_IF), and another real adapter refuses loopback.
+    for index in [Some(1), None] {
+        *d.service.test_addrs.lock().unwrap() = Some(vec![loopback([127, 0, 0, 1], index, 8)]);
         check_addrs(&d).await;
         assert_eq!(listening(), Some(port));
         assert!(accepts_on([127, 0, 0, 1], port));
