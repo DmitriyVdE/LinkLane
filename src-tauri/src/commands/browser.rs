@@ -68,9 +68,11 @@ pub fn set_as_default_browser() {
 
 #[tauri::command]
 pub fn factory_reset(app: tauri::AppHandle, state: State<'_, AppState>) {
-    let mut settings = state.settings.lock().unwrap();
-    *settings = crate::settings::Settings::default();
-    crate::settings::save_settings(&settings);
+    {
+        let mut settings = state.settings.lock().unwrap();
+        *settings = crate::settings::Settings::default();
+        crate::settings::save_settings(&settings);
+    }
 
     // Linked devices: name and port (links stay).
     use tauri::Manager;
@@ -80,8 +82,9 @@ pub fn factory_reset(app: tauri::AppHandle, state: State<'_, AppState>) {
         }
     }
 
-    use tauri::Emitter;
-    app.emit("apps-updated", ()).ok();
+    // Fills the app list again (as at startup) and tells the windows: with an
+    // empty list, reordering and hotkeys had nothing to save to until a restart.
+    crate::commands::apps::rescan_apps(app, state);
 }
 
 #[cfg(test)]
