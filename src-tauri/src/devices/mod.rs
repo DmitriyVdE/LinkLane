@@ -553,7 +553,6 @@ impl Service {
         let mut serving = Serving::default();
         let mut port: Option<u16> = None;
         let mut reported = None;
-        let mut first = true;
         loop {
             let Some(this) = service.upgrade() else {
                 return;
@@ -582,14 +581,13 @@ impl Service {
                 .cloned()
                 .collect();
             if !missing.is_empty() {
-                let (bound_port, listeners) = this.bind(&missing, port, first).await;
+                let (bound_port, listeners) = this.bind(&missing, port).await;
                 port = bound_port;
                 for (addr, listener) in listeners {
                     let task = tokio::spawn(Self::serve(service.clone(), listener));
                     serving.0.insert(addr_key(&addr), task);
                 }
             }
-            first = false;
             let problem = if addrs.is_empty() {
                 Some("This computer isn't on a local network.")
             } else if serving.0.is_empty() {
@@ -618,14 +616,15 @@ impl Service {
 
     /// Binds `addrs` on `port`, or, when the run has no port yet, on the
     /// chosen port; only when that is taken, on one free port for all.
-    /// Addresses that fail are left out (and tried again later). On a run's
-    /// first bind the previous run's listeners may still be closing, so a
-    /// taken port is tried a few more times first.
+    /// Addresses that fail are left out (and tried again later). A taken
+    /// port is tried a few more times first: on a run's first bind the
+    /// previous run's listeners may still be closing, and after a network
+    /// change another program may hold it for a moment (macOS hands a port
+    /// just freed to the next bind on port 0).
     async fn bind(
         &self,
         addrs: &[net::LanAddr],
         port: Option<u16>,
-        first: bool,
     ) -> (Option<u16>, Vec<(net::LanAddr, TcpListener)>) {
         if let Some(port) = port {
             let (bound, _) = self.bind_on(addrs, port);
@@ -644,7 +643,7 @@ impl Service {
             if !in_use {
                 return (None, bound);
             }
-            if !first || attempt >= 5 {
+            if attempt >= 5 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
