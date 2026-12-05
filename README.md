@@ -29,11 +29,11 @@ To link two computers:
 2. On the computer you want to link with, turn on **Allow linking**. It turns off by itself after 2 minutes, after a link, and when you leave the tab.
 3. On the other computer, click **Link** next to it under **On this network**, and type the 6-digit code it shows.
 
-**Unlink** removes the link on both computers. If the other one is offline, it's told when it's back on the network: LinkLane keeps trying for 30 days, and stays on the network until then. If it sends a link here first, it finds out from the answer.
+**Unlink** removes the link on both computers. If the other one is offline, it's told when both are back on the network (LinkLane keeps trying for 30 days). If it sends a link here first, it finds out from the answer.
 
 How it works:
 
-- LinkLane only uses the network for this while a computer is linked, an unlink still has to reach an offline computer, or the Devices tab is open. Otherwise it doesn't listen or announce itself.
+- LinkLane only uses the network for this while a computer is linked or the Devices tab is open. Otherwise it doesn't listen or announce itself.
 - Computers find each other with mDNS (Bonjour) on local-network adapters only, not over VPN tunnels. They listen on port 47821 by default; you can pick another one in the Devices tab (useful for a firewall rule).
 - A computer only takes connections on its local-network addresses, from private network addresses: the same network, or another one routed to it (such as a second VLAN at home). Connections from a VPN tunnel's network, from Tailscale-style 100.64.x.x addresses and from the internet are refused.
 - Linked computers talk over TLS 1.3 with their own certificates and only accept each other's. The code is checked with SPAKE2, so it never goes over the network. After 3 failed tries (a wrong code, or a request given up), Allow linking turns off until you turn it on again. Cancel on a request turns it off too.

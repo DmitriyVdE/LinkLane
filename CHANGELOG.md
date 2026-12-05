@@ -21,8 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   picker under your browsers. Links go over TLS between the two computers
   only, are taken from private networks only (not over VPN tunnels), and
   LinkLane only uses the network for this while a computer is
-  linked (or an unlink still has to reach one that was offline) or the
-  Devices tab is open.
+  linked or the Devices tab is open.
 - **Links to localhost work on linked devices.** A link to a dev server on
   `localhost`, or a sign-in page that sends you back to `localhost` (`az
   login`, `gcloud auth login`), opens on another computer and reaches this
@@ -34,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Factory reset works on the Mac.** Its confirmation never showed in the
   Mac's web view, so Reset did nothing; it now asks in the tab.
+- **Reordering and hotkeys work right after a factory reset.** The reset
+  emptied the saved browser list until LinkLane restarted, so a new order
+  was dropped and hotkeys couldn't be set.
 
 ## [0.3.1] - 2026-12-04
 
