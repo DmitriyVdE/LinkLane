@@ -18,3 +18,29 @@ export interface InstalledApp {
   icon: string | null;
   is_hidden: boolean;
 }
+
+/** Another computer running LinkLane. */
+export interface DeviceView {
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+export interface DevicesView {
+  /** This device. */
+  id: string;
+  name: string;
+  /** Port chosen in Preferences (or the default). */
+  port: number;
+  /** Port actually listened on; differs when the chosen one was taken. */
+  listening_port: number | null;
+  /** Why this device doesn't listen, if it doesn't. */
+  listen_problem: string | null;
+  /** Other computers may ask to link (on for 2 minutes). */
+  allow_linking: boolean;
+  /** "Allow linking" turned off after 3 failed tries. */
+  linking_locked: boolean;
+  linked: DeviceView[];
+  /** Found on the network, not linked yet. */
+  nearby: DeviceView[];
+}

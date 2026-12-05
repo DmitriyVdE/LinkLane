@@ -81,6 +81,9 @@ pub(crate) fn show_preferences(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("preferences") {
         window.show().ok();
         window.set_focus().ok();
+        // The window tells the devices service whether its Devices tab is
+        // open, which depends on it being shown.
+        app.emit_to("preferences", "preferences-shown", ()).ok();
     } else {
         create_preferences_window(app);
     }
@@ -146,7 +149,7 @@ pub fn create_preferences_window(app: &tauri::AppHandle) {
         tauri::WebviewUrl::App("/".into()),
     )
     .title("LinkLane Preferences")
-    .inner_size(600.0, 500.0)
+    .inner_size(600.0, 680.0)
     .resizable(false)
     .visible(false)
     .center()
