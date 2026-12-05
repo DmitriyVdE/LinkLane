@@ -31,6 +31,12 @@ export default function DevicesTab({ incomingCode, visible }: { incomingCode: Li
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const codePanel = useRef<HTMLDivElement>(null);
+
+  // The code shows at the top, maybe scrolled out of view (Link is lower down).
+  useEffect(() => {
+    if (incomingCode) codePanel.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [incomingCode]);
 
   // A confirm left open isn't still asked when the tab comes back.
   useEffect(() => {
@@ -127,7 +133,7 @@ export default function DevicesTab({ incomingCode, visible }: { incomingCode: Li
   return (
     <div className="divide-y divide-gray-200 dark:divide-gray-700">
       {incomingCode && (
-        <div className="mb-4 rounded-lg bg-blue-50 p-4 dark:bg-blue-900/30">
+        <div ref={codePanel} className="mb-4 rounded-lg bg-blue-50 p-4 dark:bg-blue-900/30">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="break-words text-sm font-medium">{incomingCode.from} wants to link with this computer.</p>
