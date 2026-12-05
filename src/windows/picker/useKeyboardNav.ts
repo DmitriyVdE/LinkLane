@@ -26,6 +26,8 @@ export function useKeyboardNav({
 }: UseKeyboardNavOptions) {
   const handleKeyDown = useCallback(
     async (e: KeyboardEvent) => {
+      // Typing in a field (the ports for a device): not a hotkey.
+      if (e.target instanceof HTMLInputElement) return;
       const { key, metaKey, ctrlKey, altKey, shiftKey } = e;
       const commandKey = isMac ? metaKey : ctrlKey;
 

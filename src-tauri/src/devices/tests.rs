@@ -780,7 +780,7 @@ async fn the_receiver_refuses_non_web_links_too() {
     link(&a, &b).await;
     // A sender without its own check.
     let (mut tls, _) = a.service.connect(b.service.my_id()).await.unwrap();
-    send(&mut tls, &Msg::OpenLink { url: "file:///etc/passwd".into() }).await.unwrap();
+    send(&mut tls, &Msg::OpenLink { url: "file:///etc/passwd".into(), forwards: vec![] }).await.unwrap();
     match recv(&mut tls).await.unwrap() {
         Msg::Error { message } => assert!(message.contains("Only web links"), "{message}"),
         other => panic!("{other:?}"),
@@ -871,4 +871,235 @@ async fn the_lockout_is_decided_before_the_next_request() {
     assert!(b.service.view().linking_locked);
     let err = a.service.start_link(b.service.my_id()).await.unwrap_err();
     assert!(err.contains("isn't accepting links"), "{err}");
+}
+
+// ---- Forwarding ports with a link (forward.rs) ----
+
+/// Stands in for a dev server or a CLI waiting for a login callback on the
+/// sender: answers what it reads, prefixed.
+async fn echo_server() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 64];
+                while let Ok(n) = tcp.read(&mut buf).await {
+                    if n == 0 || tcp.write_all(&[b"echo:", &buf[..n]].concat()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Writes `msg` on `tcp` and reads the answer (empty when it closed).
+async fn ask(tcp: &mut TcpStream, msg: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if tcp.write_all(msg).await.is_err() {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; 64];
+    let n = match timeout(Duration::from_secs(5), tcp.read(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        _ => 0,
+    };
+    buf.truncate(n);
+    buf
+}
+
+/// A new connection to the receiver's listener for a forwarded port.
+async fn connect_forward(b: &Device, port: u16) -> TcpStream {
+    let local = b.service.forward_local_port(port).expect("listening for the port");
+    TcpStream::connect((Ipv4Addr::LOCALHOST, local)).await.unwrap()
+}
+
+/// Two devices that know and link each other (both ways, as forwarding dials
+/// back to the sender).
+async fn linked_pair() -> (Device, Device) {
+    let (a, b) = (device("Mac").await, device("PC").await);
+    introduce(&a, &b);
+    introduce(&b, &a);
+    link(&a, &b).await;
+    (a, b)
+}
+
+fn grant_ids(d: &Device) -> Vec<String> {
+    d.service.forwards.lock().unwrap().grants_for_tests()
+}
+
+#[tokio::test]
+async fn forwards_a_dev_server_link() {
+    let (a, b) = linked_pair().await;
+    let port = echo_server().await;
+    let url = format!("http://localhost:{port}/app");
+    a.service.send_link(b.service.my_id(), &url).await.unwrap();
+    assert_eq!(*b.hooks.opened.lock().unwrap(), [url]);
+
+    let mut tcp = connect_forward(&b, port).await;
+    assert_eq!(ask(&mut tcp, b"hi").await, b"echo:hi");
+    assert_eq!(ask(&mut tcp, b"again").await, b"echo:again", "one connection carries more than one exchange");
+
+    // Several at once, more than the sender takes handshakes from one address.
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..8u8 {
+        let mut tcp = connect_forward(&b, port).await;
+        set.spawn(async move { ask(&mut tcp, &[b'0' + i]).await == [b"echo:".as_slice(), &[b'0' + i]].concat() });
+    }
+    while let Some(ok) = set.join_next().await {
+        assert!(ok.unwrap(), "every connection came through");
+    }
+
+    let (sent, got) = (a.service.view().forwards, b.service.view().forwards);
+    assert_eq!((sent.len(), sent[0].port, sent[0].listening, sent[0].device.as_str()), (1, port, false, "PC"));
+    assert_eq!((got.len(), got[0].port, got[0].listening, got[0].device.as_str()), (1, port, true, "Mac"));
+    assert_eq!(got[0].kind, forward::Kind::DevServer);
+}
+
+#[tokio::test]
+async fn forwards_a_login_callback_and_extra_ports() {
+    let (a, b) = linked_pair().await;
+    let (callback, extra) = (echo_server().await, echo_server().await);
+    let url = format!("https://login.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A{callback}%2Fcb");
+    a.service.send_link_with_ports(b.service.my_id(), &url, &[extra]).await.unwrap();
+    for port in [callback, extra] {
+        let mut tcp = connect_forward(&b, port).await;
+        assert_eq!(ask(&mut tcp, b"code").await, b"echo:code");
+    }
+    assert!(b.service.view().forwards.iter().all(|f| f.kind == forward::Kind::Callback));
+}
+
+#[tokio::test]
+async fn sending_the_same_port_again_renews_it() {
+    let (a, b) = linked_pair().await;
+    let port = echo_server().await;
+    let url = format!("http://localhost:{port}/");
+    a.service.send_link(b.service.my_id(), &url).await.unwrap();
+    let local = b.service.forward_local_port(port);
+    a.service.send_link(b.service.my_id(), &url).await.unwrap();
+    assert_eq!(grant_ids(&a).len(), 1);
+    assert_eq!(b.service.forward_local_port(port), local, "the same listener");
+}
+
+#[tokio::test]
+async fn nothing_on_the_port_closes_only_that_connection() {
+    let (a, b) = linked_pair().await;
+    // Bound but not listening: refuses connections, and no other test can
+    // take the port meanwhile.
+    let reserved = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    reserved.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).unwrap();
+    let port = reserved.local_addr().unwrap().as_socket().unwrap().port();
+    a.service.send_link(b.service.my_id(), &format!("http://localhost:{port}/")).await.unwrap();
+    let mut tcp = connect_forward(&b, port).await;
+    assert!(ask(&mut tcp, b"hi").await.is_empty());
+    assert!(b.service.forward_local_port(port).is_some(), "the forward stays");
+}
+
+#[tokio::test]
+async fn stopping_on_the_sender_cuts_connections_and_closes_the_listener() {
+    let (a, b) = linked_pair().await;
+    let port = echo_server().await;
+    a.service.send_link(b.service.my_id(), &format!("http://localhost:{port}/")).await.unwrap();
+    let mut open = connect_forward(&b, port).await;
+    assert_eq!(ask(&mut open, b"hi").await, b"echo:hi");
+
+    a.service.stop_forward(&format!("grant:{}", grant_ids(&a)[0]));
+    assert!(ask(&mut open, b"more").await.is_empty(), "the open connection was cut");
+    // The next connection hears the grant ended, and the listener closes.
+    let mut next = connect_forward(&b, port).await;
+    assert!(ask(&mut next, b"hi").await.is_empty());
+    assert!(eventually(|| b.service.forward_local_port(port).is_none()).await);
+}
+
+#[tokio::test]
+async fn stopping_on_the_receiver_closes_the_listener() {
+    let (a, b) = linked_pair().await;
+    let port = echo_server().await;
+    a.service.send_link(b.service.my_id(), &format!("http://localhost:{port}/")).await.unwrap();
+    let local = b.service.forward_local_port(port).unwrap();
+    b.service.stop_forward(&format!("listen:{port}"));
+    assert!(b.service.view().forwards.is_empty());
+    assert!(eventually(|| std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, local)).is_err()).await);
+}
+
+#[tokio::test]
+async fn unlinking_ends_the_forwards_on_both_sides() {
+    let (a, b) = linked_pair().await;
+    let port = echo_server().await;
+    a.service.send_link(b.service.my_id(), &format!("http://localhost:{port}/")).await.unwrap();
+    a.service.unlink(b.service.my_id()).await.unwrap();
+    assert!(grant_ids(&a).is_empty());
+    assert!(eventually(|| b.service.forward_local_port(port).is_none()).await);
+}
+
+#[tokio::test]
+async fn a_grant_works_only_for_its_device() {
+    let (a, b) = linked_pair().await;
+    let c = device("Other").await;
+    introduce(&c, &a);
+    introduce(&a, &c);
+    link(&c, &a).await;
+    let port = echo_server().await;
+    a.service.send_link(b.service.my_id(), &format!("http://localhost:{port}/")).await.unwrap();
+
+    // c is linked with a too, but the grant is b's.
+    let (mut tls, _) = c.service.connect(a.service.my_id()).await.unwrap();
+    send(&mut tls, &Msg::Forward { grant: grant_ids(&a)[0].clone() }).await.unwrap();
+    assert_eq!(recv(&mut tls).await.unwrap(), Msg::ForwardEnded);
+    // A made-up grant from b.
+    let (mut tls, _) = b.service.connect(a.service.my_id()).await.unwrap();
+    send(&mut tls, &Msg::Forward { grant: "0".repeat(32) }).await.unwrap();
+    assert_eq!(recv(&mut tls).await.unwrap(), Msg::ForwardEnded);
+}
+
+#[tokio::test]
+async fn a_port_forwarded_for_another_device_isnt_opened_again() {
+    let (a, b) = linked_pair().await;
+    let c = device("Other").await;
+    introduce(&c, &b);
+    introduce(&b, &c);
+    link(&c, &b).await;
+    let port = echo_server().await;
+    let url = format!("http://localhost:{port}/");
+    c.service.send_link(b.service.my_id(), &url).await.unwrap();
+
+    let err = a.service.send_link(b.service.my_id(), &url).await.unwrap_err();
+    assert!(err.contains(&format!("Port {port} is in use on PC")), "{err}");
+    assert_eq!(b.hooks.opened.lock().unwrap().len(), 1, "a's link didn't open");
+    assert!(grant_ids(&a).is_empty(), "a took its grant back");
+}
+
+#[tokio::test]
+async fn refuses_offers_it_doesnt_understand() {
+    let (a, b) = linked_pair().await;
+    let offer = |port: u16, grant: &str| forward::Offer { port, grant: grant.into(), kind: forward::Kind::Callback };
+    let good = "0".repeat(32);
+    for forwards in [vec![offer(80, "short")], vec![offer(0, &good)], (1..=5).map(|p| offer(p, &good)).collect()] {
+        let (mut tls, _) = a.service.connect(b.service.my_id()).await.unwrap();
+        send(&mut tls, &Msg::OpenLink { url: "http://localhost/".into(), forwards }).await.unwrap();
+        assert!(matches!(recv(&mut tls).await.unwrap(), Msg::Error { .. }));
+    }
+    assert!(b.hooks.opened.lock().unwrap().is_empty());
+    let err = a.service.send_link_with_ports(b.service.my_id(), "http://localhost:1/", &[2, 3, 4, 5]).await.unwrap_err();
+    assert!(err.contains("At most 4 ports"), "{err}");
+}
+
+#[tokio::test]
+async fn open_forwards_dont_take_the_handshake_slots() {
+    let (a, b) = linked_pair().await;
+    let port = echo_server().await;
+    a.service.send_link(b.service.my_id(), &format!("http://localhost:{port}/")).await.unwrap();
+    // More open forwarded connections than a handles handshakes at once.
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS + 4 {
+        let mut tcp = connect_forward(&b, port).await;
+        assert_eq!(ask(&mut tcp, b"x").await, b"echo:x");
+        held.push(tcp);
+    }
+    // a still takes links.
+    b.service.send_link(a.service.my_id(), "https://example.com/").await.unwrap();
+    assert_eq!(*a.hooks.opened.lock().unwrap(), ["https://example.com/"]);
 }

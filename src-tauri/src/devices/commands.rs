@@ -101,8 +101,21 @@ pub async fn unlink_device(service: State<'_, Arc<Service>>, id: String) -> Resu
     service.unlink(&id).await
 }
 
+/// Sends `url` to a linked device. `ports`: extra ports to forward, for a
+/// login whose callback isn't in the link.
 #[tauri::command]
-pub async fn send_to_device(service: State<'_, Arc<Service>>, id: String, url: String) -> Result<(), String> {
+pub async fn send_to_device(
+    service: State<'_, Arc<Service>>,
+    id: String,
+    url: String,
+    ports: Option<Vec<u16>>,
+) -> Result<(), String> {
     let service = service.inner().clone();
-    service.send_link(&id, &url).await
+    service.send_link_with_ports(&id, &url, &ports.unwrap_or_default()).await
+}
+
+/// Stops a forwarded port (Devices tab).
+#[tauri::command]
+pub fn stop_forward(service: State<'_, Arc<Service>>, key: String) {
+    service.stop_forward(&key);
 }

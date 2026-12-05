@@ -39,6 +39,21 @@ How it works:
 - Linked computers talk over TLS 1.3 with their own certificates and only accept each other's. The code is checked with SPAKE2, so it never goes over the network. After 3 failed tries (a wrong code, or a request given up), Allow linking turns off until you turn it on again. Cancel on a request turns it off too.
 - Only `http` and `https` links are sent, up to 63 KB.
 
+### Links to localhost
+
+A link to `localhost` sent to a linked computer works there too: that computer forwards the port back to this one.
+
+- **Dev servers:** a link like `http://localhost:5173` opens the dev server running on this computer.
+- **Sign-ins from the command line:** tools like `az login` or `gcloud auth login` open a sign-in page that sends you back to `http://localhost:PORT` at the end. Send that page to another computer, sign in there, and the tool here gets the callback.
+- If the callback isn't in the link (some apps register it in advance), click **:port** next to the computer in the picker and type the port.
+
+How it works:
+
+- Before it opens the link, the other computer listens on its own `localhost` (127.0.0.1 and ::1, never its network address) on that port, and passes each connection to this computer over its own TLS connection. The link stays `localhost`, so cookies and sign-ins behave as they do here.
+- Only the computer you sent the link to can use the port, and only for a while: a sign-in's port closes 30 seconds after it was used, or after 10 minutes, a dev server's after an hour without connections. **Preferences → Devices** lists forwarded ports on both computers, with **Stop**.
+- If the port is in use on the other computer, the link isn't opened there and you see why.
+- `https://localhost` works too, but the other computer's browser has to trust the dev certificate.
+
 If a computer doesn't show up:
 
 - **Windows:** let LinkLane through Windows Firewall for the network type you're on (Windows Security › Firewall & network protection › Allow an app through firewall). A Public network works too.
