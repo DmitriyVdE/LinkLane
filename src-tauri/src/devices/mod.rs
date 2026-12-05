@@ -314,8 +314,10 @@ impl Service {
         if *self.tab_open.lock().unwrap() {
             return true;
         }
-        let store = self.store.lock().unwrap();
-        !store.linked.is_empty() || store.has_unlinking(identity::now_secs())
+        // Pending unlinks don't keep it online: a device that never comes back
+        // (reinstalled, reset) would keep it there for 30 days. They go out
+        // while it's online anyway, and a device not told gets `not_linked`.
+        !self.store.lock().unwrap().linked.is_empty()
     }
 
     fn running(&self) -> bool {

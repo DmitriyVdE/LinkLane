@@ -152,7 +152,8 @@ async fn an_unlink_while_offline_reaches_the_other_side_later() {
 }
 
 /// The last link, unlinked while the other device is offline, and the tab
-/// closed: this side stays on the network until it has told the other one.
+/// closed: this side goes offline (a device that never comes back mustn't
+/// keep it online), and tells the other one when both are online again.
 #[tokio::test]
 async fn an_unlink_reaches_an_offline_device_when_it_shows_up() {
     let (a, b) = (device("Mac").await, device("PC").await);
@@ -164,11 +165,13 @@ async fn an_unlink_reaches_an_offline_device_when_it_shows_up() {
     a.service.unlink(b.service.my_id()).await.unwrap();
     a.service.set_devices_tab(false);
     assert!(a.service.view().linked.is_empty());
-    assert!(a.service.running());
+    assert!(!a.service.running());
     assert_eq!(identity::Store::load(&a.dir).unwrap().unlinking.len(), 1);
     assert_eq!(b.service.view().linked.len(), 1);
 
-    // b comes back (still linked, so it goes online) and a sees it.
+    // a is online again (the tab opened), b comes back (still linked, so it
+    // goes online) and a sees it.
+    a.service.set_devices_tab(true);
     b.service.update_running();
     let port = || *b.service.listening_port.lock().unwrap();
     assert!(eventually(|| port().is_some()).await);
@@ -177,8 +180,11 @@ async fn an_unlink_reaches_an_offline_device_when_it_shows_up() {
         Peer { id: b.service.my_id().to_string(), name: "PC".into(), addrs: vec![Ipv4Addr::LOCALHOST], port: port().unwrap() },
     );
     assert!(eventually(|| b.service.view().linked.is_empty()).await);
-    assert!(eventually(|| !a.service.running() && !b.service.running()).await);
+    assert!(eventually(|| !b.service.running()).await);
+    assert!(eventually(|| a.service.store.lock().unwrap().unlinking.is_empty()).await);
     assert!(identity::Store::load(&a.dir).unwrap().unlinking.is_empty());
+    a.service.set_devices_tab(false);
+    assert!(!a.service.running());
 }
 
 /// mDNS repeating the record of an unlinked device that doesn't answer

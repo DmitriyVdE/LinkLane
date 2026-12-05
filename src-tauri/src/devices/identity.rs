@@ -317,10 +317,6 @@ impl Store {
         self.unlinking.iter().any(|p| p.id == id && !p.expired(now))
     }
 
-    /// Whether any unlink is still to be told.
-    pub fn has_unlinking(&self, now: u64) -> bool {
-        self.unlinking.iter().any(|p| !p.expired(now))
-    }
 
     /// Drops unlinks that were told, or that waited too long. Returns
     /// whether one was dropped.
@@ -494,7 +490,7 @@ mod tests {
         assert!(!store.is_linked("a"));
         assert!(store.is_unlinking("a", 1000 + 30 * day));
         assert!(!store.is_unlinking("never-linked", 1000));
-        assert!(!store.has_unlinking(1000 + 31 * day));
+        assert!(!store.is_unlinking("a", 1000 + 31 * day));
         // Kept on disk.
         let dir = temp_dir("unlinking");
         store.save(&dir).unwrap();
