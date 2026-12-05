@@ -61,8 +61,8 @@ pub(crate) fn cache_missing_icons(state: &AppState, app_names: &[String]) -> boo
     let mut inserted_any = false;
     let mut icons = state.icons.lock().unwrap();
     for (name, icon) in discovered {
-        if !icons.contains_key(&name) {
-            icons.insert(name, icon);
+        if let std::collections::hash_map::Entry::Vacant(slot) = icons.entry(name) {
+            slot.insert(icon);
             inserted_any = true;
         }
     }
