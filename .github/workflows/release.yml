@@ -136,7 +136,7 @@ jobs:
           args: ${{ matrix.args }}
           tagName: ${{ steps.meta.outputs.tag }}
           releaseName: "LinkLane v${{ steps.meta.outputs.version }}"
-          releaseBody: "Download the `.dmg` below, or install with `brew install --cask estruyf/tap/linklane`. See the [changelog](https://github.com/estruyf/LinkLane/blob/main/CHANGELOG.md) for what changed."
+          releaseBody: "macOS: download the `.dmg` below, or install with `brew install --cask estruyf/tap/linklane`. Windows: download and run `LinkLane_${{ steps.meta.outputs.version }}_x64-setup.exe` (not code-signed yet, so SmartScreen may warn). See the [changelog](https://github.com/estruyf/LinkLane/blob/main/CHANGELOG.md) for what changed."
           releaseDraft: false
           includeUpdaterJson: true
           prerelease: ${{ steps.meta.outputs.prerelease }}
@@ -162,3 +162,64 @@ jobs:
             exit 0
           fi
           ./homebrew/publish-cask.sh --push
+
+  # Runs after the macOS job, so the release already exists and tauri-action
+  # adds the Windows installer and its updater entry to the same latest.json
+  # instead of racing the macOS job for it.
+  build-tauri-windows:
+    needs: build-tauri-macos
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+
+      - name: Resolve the version and tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          PRERELEASE=false
+          case "$TAG" in *-*) PRERELEASE=true ;; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Builds the NSIS installer (tauri.windows.conf.json) and signs it for
+      # the in-app updater. The installer itself is not code-signed.
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: "LinkLane v${{ steps.meta.outputs.version }}"
+          releaseDraft: false
+          includeUpdaterJson: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: artifacts-windows-latest
+          path: src-tauri/target/release/bundle/nsis/*
+          if-no-files-found: error

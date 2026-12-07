@@ -2,6 +2,7 @@ import { useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { InstalledApp } from "../../types";
+import { isMac } from "../../platform";
 
 interface UseKeyboardNavOptions {
   apps: InstalledApp[];
@@ -20,7 +21,8 @@ export function useKeyboardNav({
 }: UseKeyboardNavOptions) {
   const handleKeyDown = useCallback(
     async (e: KeyboardEvent) => {
-      const { key, metaKey, altKey, shiftKey } = e;
+      const { key, metaKey, ctrlKey, altKey, shiftKey } = e;
+      const commandKey = isMac ? metaKey : ctrlKey;
 
       // Escape → hide picker
       if (key === "Escape") {
@@ -30,8 +32,8 @@ export function useKeyboardNav({
         return;
       }
 
-      // Cmd+C → copy URL
-      if (metaKey && key === "c") {
+      // Cmd+C (Ctrl+C on Windows) → copy URL
+      if (commandKey && key === "c") {
         e.preventDefault();
         if (url) {
           await invoke("copy_url_to_clipboard", { url });
@@ -70,7 +72,7 @@ export function useKeyboardNav({
       }
 
       // Single-key hotkey (no modifier except alt/shift for launch options)
-      if (!metaKey && key.length === 1) {
+      if (!commandKey && key.length === 1) {
         const matchedApp = apps.find(
           (app) => app.hotkey?.toLowerCase() === key.toLowerCase()
         );
