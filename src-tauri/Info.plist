@@ -57,5 +57,11 @@
 	</array>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>LinkLane finds your other computers on this network so you can open links on them.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_linklane._tcp</string>
+	</array>
 </dict>
 </plist>

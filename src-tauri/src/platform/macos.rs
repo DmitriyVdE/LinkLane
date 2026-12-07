@@ -24,6 +24,36 @@ pub fn installed_app_names() -> Vec<String> {
     }
 }
 
+/// The Mac's hardware UUID (`IOPlatformUUID`), to tell computers apart.
+/// Migration Assistant copies files, not this.
+pub fn machine_id() -> Option<String> {
+    let out = Command::new("ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| line.contains("\"IOPlatformUUID\""))
+        .and_then(|line| line.split('"').nth(3))
+        .map(str::to_string)
+        .filter(|id| !id.is_empty())
+}
+
+/// The computer's name as set in System Settings → General → Sharing.
+/// Asked once: it is shown often, and `scutil` is a process start. So a
+/// rename in System Settings shows (and is announced) only after LinkLane
+/// restarts; a name set in the Devices tab applies at once.
+pub fn computer_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Mac".to_string())
+    })
+    .clone()
+}
+
 /// `/Applications` holds every app, so the names are filtered by the known
 /// browsers.
 pub fn lists_only_browsers() -> bool {

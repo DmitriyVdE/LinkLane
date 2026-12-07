@@ -1,16 +1,19 @@
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import GeneralTab from "./GeneralTab";
+import DevicesTab, { type LinkCode } from "./DevicesTab";
 import { useTauriEvent } from "../../hooks/useTauriEvent";
 
 const AppsTab = lazy(() => import("./AppsTab"));
 const AboutTab = lazy(() => import("./AboutTab"));
 
-type Tab = "general" | "apps" | "about";
+type Tab = "general" | "apps" | "devices" | "about";
 
 const tabs: { id: Tab; label: string }[] = [
   { id: "general", label: "General" },
   { id: "apps", label: "Apps" },
+  { id: "devices", label: "Devices" },
   { id: "about", label: "About" },
 ];
 
@@ -27,6 +30,51 @@ export default function PreferencesWindow() {
     setUpdateCheckRequest((n) => n + 1);
   }, []);
   useTauriEvent<null>("check-for-updates", onCheckForUpdates);
+
+  // Another computer asked to link: show the code on the Devices tab (which
+  // is open: linking is only allowed from there).
+  const [incomingCode, setIncomingCode] = useState<LinkCode | null>(null);
+  const onLinkCode = useCallback((code: LinkCode) => setIncomingCode(code), []);
+  const onLinkCodeDone = useCallback(() => setIncomingCode(null), []);
+  useTauriEvent<LinkCode>("device-link-code", onLinkCode);
+  useTauriEvent<null>("device-link-code-done", onLinkCodeDone);
+
+  // Linked devices only listen on the network while one is linked or the
+  // Devices tab is open, so tell them when it opens and closes: switching
+  // tabs, or hiding or showing this window.
+  const [shown, setShown] = useState(false);
+  const onShown = useCallback(() => setShown(true), []);
+  useTauriEvent<null>("preferences-shown", onShown);
+  useEffect(() => {
+    const win = getCurrentWebviewWindow();
+    // Set when this effect is cleaned up before the listener is in place,
+    // which then removes it at once instead of leaking it.
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    win
+      .isVisible()
+      .then((visible) => {
+        if (!cancelled) setShown(visible);
+      })
+      .catch(() => { });
+    win
+      .onFocusChanged(({ payload: focused }) => {
+        if (focused) setShown(true);
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => { });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+  const devicesTabOpen = activeTab === "devices" && shown;
+  useEffect(() => {
+    invoke("set_devices_tab_open", { open: devicesTabOpen }).catch(() => { });
+  }, [devicesTabOpen]);
 
   useEffect(() => {
     if (activeTab === "apps") {
@@ -57,6 +105,7 @@ export default function PreferencesWindow() {
     window
       .onCloseRequested(async (event) => {
         event.preventDefault();
+        setShown(false);
         await window.hide();
       })
       .then((fn) => {
@@ -89,7 +138,7 @@ export default function PreferencesWindow() {
 
       <div className="flex-1 overflow-auto p-6">
         <div className={activeTab === "general" ? "block" : "hidden"}>
-          <GeneralTab />
+          <GeneralTab visible={activeTab === "general" && shown} />
         </div>
 
         {appsTabVisited && (
@@ -99,6 +148,10 @@ export default function PreferencesWindow() {
             </Suspense>
           </div>
         )}
+
+        <div className={activeTab === "devices" ? "block" : "hidden"}>
+          <DevicesTab incomingCode={incomingCode} visible={devicesTabOpen} />
+        </div>
 
         {aboutTabVisited && (
           <div className={activeTab === "about" ? "block" : "hidden"}>

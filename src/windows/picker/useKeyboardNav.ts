@@ -1,11 +1,14 @@
 import { useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import type { InstalledApp } from "../../types";
+import type { DeviceView, InstalledApp } from "../../types";
 import { isMac } from "../../platform";
 
 interface UseKeyboardNavOptions {
   apps: InstalledApp[];
+  /** Linked devices listed after the browsers. */
+  devices: DeviceView[];
+  onSendToDevice: (device: DeviceView) => void;
   url: string;
   focusedIndex: number;
   setFocusedIndex: (index: number | ((prev: number) => number)) => void;
@@ -14,6 +17,8 @@ interface UseKeyboardNavOptions {
 
 export function useKeyboardNav({
   apps,
+  devices,
+  onSendToDevice,
   url,
   focusedIndex,
   setFocusedIndex,
@@ -46,13 +51,21 @@ export function useKeyboardNav({
       // Arrow navigation
       if (key === "ArrowDown") {
         e.preventDefault();
-        setFocusedIndex((prev) => Math.min(prev + 1, apps.length - 1));
+        setFocusedIndex((prev) => Math.min(prev + 1, apps.length + devices.length - 1));
         return;
       }
 
       if (key === "ArrowUp") {
         e.preventDefault();
         setFocusedIndex((prev) => Math.max(prev - 1, 0));
+        return;
+      }
+
+      // Enter on a device → send the link there
+      const device = devices[focusedIndex - apps.length];
+      if (key === "Enter" && !apps[focusedIndex] && device) {
+        e.preventDefault();
+        if (url) onSendToDevice(device);
         return;
       }
 
@@ -90,7 +103,7 @@ export function useKeyboardNav({
         }
       }
     },
-    [apps, url, focusedIndex, setFocusedIndex]
+    [apps, devices, onSendToDevice, url, focusedIndex, setFocusedIndex]
   );
 
   // Attach global keydown listener

@@ -1,5 +1,6 @@
 mod apps;
 mod commands;
+mod devices;
 mod platform;
 mod settings;
 mod state;
@@ -48,7 +49,15 @@ pub fn run() {
     }));
 
     builder
-        .plugin(tauri_plugin_log::Builder::new().level(log::LevelFilter::Debug).build())
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .level(log::LevelFilter::Debug)
+                // At debug level mDNS logs every packet, and rustls every
+                // TLS handshake (one per link sent, linking and unlinking).
+                .level_for("mdns_sd", log::LevelFilter::Info)
+                .level_for("rustls", log::LevelFilter::Info)
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
@@ -72,6 +81,17 @@ pub fn run() {
             set_app_hotkey,
             set_app_hotkeys,
             resize_picker,
+            devices::commands::get_devices,
+            devices::commands::set_device_name,
+            devices::commands::set_device_port,
+            devices::commands::start_device_link,
+            devices::commands::finish_device_link,
+            devices::commands::cancel_device_link,
+            devices::commands::set_devices_tab_open,
+            devices::commands::allow_device_linking,
+            devices::commands::cancel_incoming_device_link,
+            devices::commands::unlink_device,
+            devices::commands::send_to_device,
         ])
         .setup(|app| {
             // Hide from dock (agent app)
@@ -113,6 +133,22 @@ pub fn run() {
                 handle_incoming_url(app.handle(), &url);
             }
 
+            // Linked devices on the local network.
+            match devices::Service::new(
+                devices::default_dir(),
+                std::sync::Arc::new(devices::commands::AppHooks(app.handle().clone())),
+            ) {
+                Ok(service) => {
+                    service.start();
+                    app.resources_table().add(devices::ShutdownGuard(service.clone()));
+                    app.manage(service);
+                }
+                Err(e) => {
+                    log::warn!("devices: not started: {e}");
+                    app.manage(devices::commands::StartError(devices::start_error(&e)));
+                }
+            }
+
             // Initial scan: populate installed apps + icons in background
             let handle2 = app.handle().clone();
             std::thread::spawn(move || {
@@ -125,8 +161,17 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Say goodbye on the network, so other devices drop this one at
+            // once (also before an update restarts LinkLane).
+            if let tauri::RunEvent::Exit = event {
+                if let Some(service) = app.try_state::<std::sync::Arc<devices::Service>>() {
+                    service.stop_for_good();
+                }
+            }
+        });
 }
 
 pub(crate) fn handle_incoming_url(app: &tauri::AppHandle, url: &str) {
