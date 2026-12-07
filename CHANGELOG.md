@@ -5,6 +5,16 @@ All notable changes to LinkLane are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Settings can't get lost.** A `settings.json` that couldn't be read was
+  replaced by the defaults at the next save, losing the order, hotkeys and
+  hidden browsers. LinkLane now writes the file in one step (a temporary file
+  renamed over it), keeps a damaged file as `settings.json.bad`, and tries a
+  read again when another program has the file open for a moment.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
