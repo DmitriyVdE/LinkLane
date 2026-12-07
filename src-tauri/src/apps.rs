@@ -46,7 +46,7 @@ pub fn known_apps() -> HashMap<&'static str, KnownApp> {
     app!("Firefox", private: "--private-window");
     app!("Firefox Developer Edition", private: "--private-window");
     app!("Firefox Nightly", private: "--private-window");
-    app!("Floorp");
+    app!("Floorp", private: "--private-window");
     app!("Google Chrome", private: "--incognito");
     app!("Google Chrome Beta", private: "--incognito");
     app!("Google Chrome Canary", private: "--incognito");
@@ -74,10 +74,10 @@ pub fn known_apps() -> HashMap<&'static str, KnownApp> {
     app!("Tor Browser");
     app!("Vivaldi");
     app!("Vivaldi Snapshot");
-    app!("Waterfox");
+    app!("Waterfox", private: "--private-window");
     app!("Wavebox", private: "--incognito");
     app!("Zen", private: "--private-window");
-    app!("Zen Browser");
+    app!("Zen Browser", private: "--private-window");
     app!("Iridium");
     app!("Lagrange");
     app!("Maxthon");
