@@ -314,7 +314,9 @@ async fn pipe(port: u16, mut local: TcpStream, mut remote: Tls, mut stop: watch:
         Some(Ok((sent, received))) => log::info!(
             "devices: forwarded a connection on localhost:{port} ({sent} bytes sent to the other device, {received} received)"
         ),
-        Some(Err(e)) => log::info!("devices: forwarded connection on localhost:{port} broke off: {e}"),
+        // A local server often resets instead of closing (az after its
+        // callback): normal, so not at info.
+        Some(Err(e)) => log::debug!("devices: forwarded connection on localhost:{port} broke off: {e}"),
         None => log::info!("devices: forwarded connection on localhost:{port} cut off: the forward ended"),
     }
 }
