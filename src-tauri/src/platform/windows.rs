@@ -235,6 +235,9 @@ pub fn launch(app_name: &str, url: &str, private_arg: Option<&str>, _background:
 
     if let Err(e) = Command::new(&browser.exe)
         .args(launch_args(url, private_arg))
+        // Shift+click opens a private window, and Firefox-based browsers that
+        // start while Shift is down offer Troubleshoot Mode instead. Others ignore it.
+        .env("MOZ_DISABLE_SAFE_MODE_KEY", "1")
         .spawn()
     {
         log::warn!("launch: could not start {}: {}", browser.exe, e);
