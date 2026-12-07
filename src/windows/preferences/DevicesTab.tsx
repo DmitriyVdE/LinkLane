@@ -32,6 +32,9 @@ export default function DevicesTab({ incomingCode, visible }: { incomingCode: Li
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const codePanel = useRef<HTMLDivElement>(null);
+  // "Copied" after Copy, until the next code.
+  const [copied, setCopied] = useState(false);
+  useEffect(() => setCopied(false), [incomingCode]);
 
   // The code shows at the top, maybe scrolled out of view (Link is lower down).
   useEffect(() => {
@@ -143,9 +146,23 @@ export default function DevicesTab({ incomingCode, visible }: { incomingCode: Li
               Cancel
             </button>
           </div>
-          <p className="mt-2 font-mono text-3xl tracking-widest">
-            {incomingCode.code.slice(0, 3)} {incomingCode.code.slice(3)}
-          </p>
+          <div className="mt-2 flex items-center gap-3">
+            <p className="font-mono text-3xl tracking-widest">
+              {incomingCode.code.slice(0, 3)} {incomingCode.code.slice(3)}
+            </p>
+            <button
+              onClick={async () => {
+                // Writes any text, not only links.
+                const ok = await invoke<boolean>("copy_url_to_clipboard", { url: incomingCode.code }).catch(() => false);
+                setCopied(ok);
+              }}
+              className={secondary}
+              type="button"
+              title="For pasting on the other computer, through a shared clipboard or a remote session"
+            >
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </div>
           <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
             Didn't ask for this? Click Cancel, which also turns Allow linking off. The code stops working after 2 minutes.
           </p>
