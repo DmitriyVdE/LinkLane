@@ -287,6 +287,7 @@ impl Drop for Open {
 /// A forwarded connection accepted on the sender, to be piped once the
 /// handshake limits no longer apply (see `Service::serve`).
 pub struct Pipe {
+    port: u16,
     tls: Tls,
     local: TcpStream,
     stop: watch::Receiver<()>,
@@ -295,16 +296,26 @@ pub struct Pipe {
 
 impl Pipe {
     pub async fn run(self) {
-        pipe(self.local, self.tls, self.stop).await;
+        pipe(self.port, self.local, self.tls, self.stop).await;
     }
 }
 
-/// Copies both ways until either side closes or the forward ends.
-async fn pipe(mut a: TcpStream, mut b: Tls, mut stop: watch::Receiver<()>) {
-    tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+/// Copies both ways between `local` (the browser on the receiver, the
+/// server on the sender) and the other device, until either side closes or
+/// the forward ends. Logs each connection, so a forward can be checked
+/// afterwards (a login callback is one short connection).
+async fn pipe(port: u16, mut local: TcpStream, mut remote: Tls, mut stop: watch::Receiver<()>) {
+    let copied = tokio::select! {
+        copied = tokio::io::copy_bidirectional(&mut local, &mut remote) => Some(copied),
         // Changes only by the sender being dropped: the forward ended.
-        _ = stop.changed() => {}
+        _ = stop.changed() => None,
+    };
+    match copied {
+        Some(Ok((sent, received))) => log::info!(
+            "devices: forwarded a connection on localhost:{port} ({sent} bytes sent to the other device, {received} received)"
+        ),
+        Some(Err(e)) => log::info!("devices: forwarded connection on localhost:{port} broke off: {e}"),
+        None => log::info!("devices: forwarded connection on localhost:{port} cut off: the forward ended"),
     }
 }
 
@@ -411,7 +422,7 @@ impl Service {
             return Ok(None);
         };
         send(&mut tls, &Msg::Ok).await?;
-        Ok(Some(Pipe { tls, local, stop, _open: open }))
+        Ok(Some(Pipe { port, tls, local, stop, _open: open }))
     }
 
     // ---- Receiver ----
@@ -542,7 +553,7 @@ impl Service {
         match opened {
             Ok(Ok((tls, Msg::Ok))) => {
                 let _open = open;
-                pipe(tcp, tls, stop).await;
+                pipe(port, tcp, tls, stop).await;
             }
             Ok(Ok((_, Msg::ForwardEnded))) => {
                 log::info!("devices: the forward of localhost:{port} ended on the other device");
