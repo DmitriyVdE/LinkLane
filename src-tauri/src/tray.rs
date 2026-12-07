@@ -93,7 +93,7 @@ fn restore_picker(app: &tauri::AppHandle) {
 }
 
 fn open_picker_from_clipboard_url(app: &tauri::AppHandle) {
-    let Some(raw_text) = read_clipboard_text() else {
+    let Some(raw_text) = read_clipboard_text(app) else {
         app.emit("invalid-copied-url", ()).ok();
         show_picker(app);
         return;
@@ -109,13 +109,9 @@ fn open_picker_from_clipboard_url(app: &tauri::AppHandle) {
     }
 }
 
-fn read_clipboard_text() -> Option<String> {
-    let output = std::process::Command::new("pbpaste").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-
-    let text = String::from_utf8(output.stdout).ok()?;
+fn read_clipboard_text(app: &tauri::AppHandle) -> Option<String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let text = app.clipboard().read_text().ok()?;
     if text.trim().is_empty() {
         return None;
     }
