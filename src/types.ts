@@ -43,4 +43,17 @@ export interface DevicesView {
   linked: DeviceView[];
   /** Found on the network, not linked yet. */
   nearby: DeviceView[];
+  /** Ports forwarded for links to localhost, both ways. */
+  forwards: ForwardView[];
+}
+
+export interface ForwardView {
+  /** For `stop_forward`. */
+  key: string;
+  port: number;
+  /** The other device's name. */
+  device: string;
+  /** True: localhost:port here goes to `device`. False: `device` uses this computer's port. */
+  listening: boolean;
+  kind: "callback" | "dev_server";
 }

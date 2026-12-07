@@ -92,6 +92,7 @@ pub fn run() {
             devices::commands::cancel_incoming_device_link,
             devices::commands::unlink_device,
             devices::commands::send_to_device,
+            devices::commands::stop_forward,
         ])
         .setup(|app| {
             // Hide from dock (agent app)

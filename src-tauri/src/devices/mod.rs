@@ -3,6 +3,7 @@
 //! easy to rebase on upstream.
 
 mod discovery;
+mod forward;
 mod identity;
 mod net;
 mod pairing;
@@ -118,6 +119,8 @@ pub struct DevicesView {
     pub linking_locked: bool,
     pub linked: Vec<DeviceView>,
     pub nearby: Vec<DeviceView>,
+    /// Ports forwarded for links, both ways.
+    pub forwards: Vec<forward::ForwardView>,
 }
 
 type Tls = tokio_rustls::TlsStream<TcpStream>;
@@ -256,6 +259,10 @@ pub struct Service {
     testing: bool,
     /// Tests: take connections on 127.0.0.1 (normal use refuses them).
     allow_loopback: std::sync::atomic::AtomicBool,
+    /// Ports forwarded for links (`forward.rs`).
+    forwards: Mutex<forward::Forwards>,
+    /// Forwarded connections being set up at once (`forward::MAX_DIALS`).
+    forward_dials: tokio::sync::Semaphore,
 }
 
 impl Service {
@@ -298,6 +305,8 @@ impl Service {
             test_addrs: Mutex::new(None),
             testing,
             allow_loopback: std::sync::atomic::AtomicBool::new(testing),
+            forwards: Mutex::new(forward::Forwards::default()),
+            forward_dials: tokio::sync::Semaphore::new(forward::MAX_DIALS),
         }))
     }
 
@@ -371,6 +380,8 @@ impl Service {
             if let Some(listener) = self.listener.lock().unwrap().take() {
                 listener.abort();
             }
+            // Offline: forwards end too (their connections with them).
+            self.forwards.lock().unwrap().clear();
             // Counted under the run lock, so a run that starts after this
             // always sees it.
             if let Some(discovery) = self.discovery.lock().unwrap().take() {
@@ -604,6 +615,7 @@ impl Service {
                 this.listening(run, port, problem);
             }
             this.addr_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            this.sweep_forwards();
             if !this.store.lock().unwrap().unlinking.is_empty() {
                 tauri::async_runtime::spawn(this.clone().retry_unlinks());
             }
@@ -792,6 +804,7 @@ impl Service {
             linking_locked: self.link_window.lock().unwrap().locked,
             linked,
             nearby,
+            forwards: self.forward_views(),
         }
     }
 
@@ -938,10 +951,25 @@ impl Service {
     }
 
     /// Sends `url` to the linked device `id`, whose picker then opens.
+    #[cfg(test)]
     pub async fn send_link(self: &Arc<Self>, id: &str, url: &str) -> Result<(), String> {
+        self.send_link_with_ports(id, url, &[]).await
+    }
+
+    /// Sends `url` to the linked device `id`, forwarding the ports it needs
+    /// (`forward::ports_in`) plus `extra_ports` (a login whose callback isn't
+    /// in the link).
+    pub async fn send_link_with_ports(self: &Arc<Self>, id: &str, url: &str, extra_ports: &[u16]) -> Result<(), String> {
         let Some(url) = web_url(url) else {
             return Err("Only web links can be sent.".into());
         };
+        let mut ports = forward::ports_in(&url);
+        for &port in extra_ports {
+            forward::add(&mut ports, port, forward::Kind::Callback);
+        }
+        if ports.len() > forward::MAX_PORTS {
+            return Err(format!("At most {} ports can be forwarded with a link.", forward::MAX_PORTS));
+        }
         // The message around the link takes a few dozen bytes more.
         if url.as_str().len() > wire::MAX_LEN - 1024 {
             return Err("This link is too long to send to another device (over 63 KB).".into());
@@ -949,8 +977,18 @@ impl Service {
         if !self.store.lock().unwrap().is_linked(id) {
             return Err("That device isn't linked.".into());
         }
+        let (offers, new_grants) = self.grant_ports(id, &ports);
+        let sent = self.send_open_link(id, url.as_str(), offers).await;
+        if sent.is_err() {
+            // Not opened there: the new grants have no use.
+            self.revoke(&new_grants);
+        }
+        sent
+    }
+
+    async fn send_open_link(self: &Arc<Self>, id: &str, url: &str, forwards: Vec<forward::Offer>) -> Result<(), String> {
         let (mut tls, name) = self.connect(id).await?;
-        send(&mut tls, &Msg::OpenLink { url: url.as_str().to_string() })
+        send(&mut tls, &Msg::OpenLink { url: url.to_string(), forwards })
             .await
             .map_err(|e| friendly(&e))?;
         match timeout(STEP_TIMEOUT, recv(&mut tls)).await {
@@ -962,6 +1000,7 @@ impl Service {
                     store.unlink(id);
                     self.save(&store).ok();
                 }
+                self.drop_forwards_of(id);
                 self.update_running();
                 self.hooks.changed();
                 Err(format!(
@@ -1059,6 +1098,7 @@ impl Service {
             store.unlink_and_tell(id, identity::now_secs());
             self.save(&store)
         };
+        self.drop_forwards_of(id);
         self.hooks.changed();
         self.tell_unlinked(id, true).await;
         self.update_running();
@@ -1169,10 +1209,15 @@ impl Service {
                 continue;
             };
             tokio::spawn(async move {
-                let _permit = permit;
-                let _ip_slot = ip_slot;
                 match timeout(CONNECTION_TIMEOUT, service.handle(tcp)).await {
-                    Ok(Ok(())) => {}
+                    // A forwarded connection may stay open long: it no
+                    // longer counts toward the handshake limits.
+                    Ok(Ok(Some(pipe))) => {
+                        drop(permit);
+                        drop(ip_slot);
+                        pipe.run().await;
+                    }
+                    Ok(Ok(None)) => {}
                     Ok(Err(e)) => log::debug!("devices: connection from {from}: {e}"),
                     Err(_) => log::debug!("devices: connection from {from} took too long"),
                 }
@@ -1214,7 +1259,9 @@ impl Service {
             || net::accepts(local.ip(), remote.ip(), &adapters.lan, &adapters.skipped)
     }
 
-    async fn handle(self: &Arc<Self>, tcp: TcpStream) -> io::Result<()> {
+    /// Answers one connection. A forwarded connection comes back as a pipe
+    /// to run outside the limits for handshakes (see `serve`).
+    async fn handle(self: &Arc<Self>, tcp: TcpStream) -> io::Result<Option<forward::Pipe>> {
         if !self.accepts(tcp.local_addr()?, tcp.peer_addr()?) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not from the local network"));
         }
@@ -1229,16 +1276,25 @@ impl Service {
         send(&mut tls, &Msg::Hello { v: wire::VERSION, name: self.name() }).await?;
         let name = match tokio::time::timeout_at(opening, recv(&mut tls)).await?? {
             Msg::Hello { v, name } if v == wire::VERSION => peer_name(&name),
-            Msg::Hello { .. } => return reply_error(&mut tls, OTHER_VERSION).await,
-            _ => return reply_error(&mut tls, "Unexpected message.").await,
+            Msg::Hello { .. } => return reply_error(&mut tls, OTHER_VERSION).await.map(|()| None),
+            _ => return reply_error(&mut tls, "Unexpected message.").await.map(|()| None),
         };
         let linked = self.store.lock().unwrap().is_linked(&peer_id);
         if linked {
             self.update_linked_name(&peer_id, &name);
         }
 
-        match tokio::time::timeout_at(opening, recv(&mut tls)).await?? {
-            Msg::OpenLink { url } => {
+        let msg = tokio::time::timeout_at(opening, recv(&mut tls)).await??;
+        if let Msg::Forward { grant } = msg {
+            return self.accept_forward(tls, &peer_id, &grant).await;
+        }
+        self.answer_message(tls, &peer_id, &name, linked, msg).await.map(|()| None)
+    }
+
+    async fn answer_message(self: &Arc<Self>, mut tls: Tls, peer_id: &str, name: &str, linked: bool, msg: Msg) -> io::Result<()> {
+        let peer_id = peer_id.to_string();
+        match msg {
+            Msg::OpenLink { url, forwards } => {
                 if !linked {
                     let sent = send(&mut tls, &Msg::NotLinked).await;
                     if sent.is_ok() {
@@ -1250,6 +1306,12 @@ impl Service {
                 let Some(url) = web_url(&url) else {
                     return reply_error(&mut tls, "Only web links can be opened.").await;
                 };
+                // Listening before the link opens, so its first request
+                // already reaches the other device.
+                if let Err(message) = self.open_forwards(&peer_id, &forwards).await {
+                    log::info!("devices: didn't open a link from {name}: {message}");
+                    return reply_error(&mut tls, &message).await;
+                }
                 // The parsed form: what was checked is what opens.
                 self.hooks.open_link(url.as_str());
                 send(&mut tls, &Msg::Ok).await
@@ -1261,13 +1323,18 @@ impl Service {
                     store.unlink(&peer_id);
                     self.save(&store).ok();
                     drop(store);
+                    self.drop_forwards_of(&peer_id);
                     self.hooks.changed();
                 }
                 let sent = send(&mut tls, &Msg::Ok).await;
                 self.update_running();
                 sent
             }
-            Msg::PairStart => self.respond_link(tls, &peer_id, &name).await,
+            Msg::StopForward { grant } => {
+                self.forward_stopped_by(&peer_id, &grant);
+                send(&mut tls, &Msg::Ok).await
+            }
+            Msg::PairStart => self.respond_link(tls, &peer_id, name).await,
             _ => reply_error(&mut tls, "Unexpected message.").await,
         }
     }

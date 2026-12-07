@@ -17,10 +17,12 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::forward::Offer;
 use super::identity::{device_id, Identity};
 
-/// Protocol version, sent in `hello`. 2: both sides say hello.
-pub const VERSION: u32 = 2;
+/// Protocol version, sent in `hello`. 2: both sides say hello. 3: ports
+/// forwarded with a link.
+pub const VERSION: u32 = 3;
 
 /// Largest message sent or accepted, so a bad peer can't make us allocate
 /// much.
@@ -31,8 +33,22 @@ pub const MAX_LEN: usize = 64 * 1024;
 pub enum Msg {
     /// First message from each side.
     Hello { v: u32, name: String },
-    /// Open this link in your picker.
-    OpenLink { url: String },
+    /// Open this link in your picker, after listening on `localhost` for the
+    /// `forwards` (see `forward.rs`).
+    OpenLink {
+        url: String,
+        #[serde(default)]
+        forwards: Vec<Offer>,
+    },
+    /// Forward this connection to `localhost` on your side, on the port of
+    /// `grant`. Answered with `ok` (then raw bytes both ways), `error`, or
+    /// `forward_ended`.
+    Forward { grant: String },
+    /// The grant ended: close the listener for it.
+    ForwardEnded,
+    /// The sender stopped the forward `grant` (Stop in the Devices tab, on
+    /// either side): end it. Answered with `ok`.
+    StopForward { grant: String },
     /// The sender no longer links with you.
     Unlink,
     /// Answer to `open_link` from a device this one isn't linked with (any
@@ -270,7 +286,10 @@ mod tests {
     #[tokio::test]
     async fn round_trips_messages() {
         let (mut a, mut b) = tokio::io::duplex(1024);
-        let msg = Msg::OpenLink { url: "https://example.com/?a=1".into() };
+        let msg = Msg::OpenLink {
+            url: "http://localhost:5173/".into(),
+            forwards: vec![Offer { port: 5173, grant: "0".repeat(32), kind: super::super::forward::Kind::DevServer }],
+        };
         send(&mut a, &msg).await.unwrap();
         assert_eq!(recv(&mut b).await.unwrap(), msg);
     }
@@ -290,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn doesnt_send_a_huge_message() {
         let (mut a, _b) = tokio::io::duplex(1024);
-        let msg = Msg::OpenLink { url: format!("https://example.com/{}", "a".repeat(MAX_LEN)) };
+        let msg = Msg::OpenLink { url: format!("https://example.com/{}", "a".repeat(MAX_LEN)), forwards: vec![] };
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), send(&mut a, &msg)).await;
         let err = result.expect("refused at once").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

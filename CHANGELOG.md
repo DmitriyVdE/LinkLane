@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only, are taken from private networks only (not over VPN tunnels), and
   LinkLane only uses the network for this while a computer is
   linked or the Devices tab is open.
+- **Links to localhost work on linked devices.** A link to a dev server on
+  `localhost`, or a sign-in page that sends you back to `localhost` (`az
+  login`, `gcloud auth login`), opens on another computer and reaches this
+  one: the other computer forwards the port here while it's needed. For a
+  callback that isn't in the link, click **:port** next to the computer in
+  the picker. Forwarded ports are listed in Preferences › Devices, with Stop.
 
 ### Fixed
 

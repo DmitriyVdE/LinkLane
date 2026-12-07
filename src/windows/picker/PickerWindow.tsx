@@ -24,18 +24,21 @@ export default function PickerWindow() {
   const onlineDevices = devices?.linked.filter((d) => d.online) ?? [];
   const itemCount = visibleApps.length + onlineDevices.length;
   const [sendingTo, setSendingTo] = useState<string | null>(null);
+  // "Send with port…": the device whose port field is open, and its text.
+  const [portsFor, setPortsFor] = useState<string | null>(null);
+  const [portsText, setPortsText] = useState("");
   // Counts the links shown, so a send that finishes after the next link
   // came in doesn't hide that picker or show its error over it.
   const shownLink = useRef(0);
 
   // Sends the link to a linked device, whose own picker then opens.
   const sendToDevice = useCallback(
-    async (device: DeviceView) => {
+    async (device: DeviceView, ports?: number[]) => {
       if (!url || sendingTo) return;
       const link = shownLink.current;
       setSendingTo(device.id);
       try {
-        await invoke("send_to_device", { id: device.id, url });
+        await invoke("send_to_device", { id: device.id, url, ports });
         if (shownLink.current === link) await getCurrentWebviewWindow().hide();
       } catch (err) {
         if (shownLink.current === link) {
@@ -56,6 +59,7 @@ export default function PickerWindow() {
     shownLink.current++;
     // A send for the previous link mustn't block this one.
     setSendingTo(null);
+    setPortsFor(null);
     setUrl(payload);
     setNoUrlMessage("");
     setFocusedIndex(0);
@@ -234,17 +238,56 @@ export default function PickerWindow() {
                 <div className="mx-3 my-1 border-t border-black/10 dark:border-white/10" />
                 {onlineDevices.map((device, i) => {
                   const index = visibleApps.length + i;
+                  const ports = parsePorts(portsText);
                   return (
-                    <DeviceButton
-                      key={device.id}
-                      device={device}
-                      focused={index === focusedIndex}
-                      sending={sendingTo === device.id}
-                      onSend={sendToDevice}
-                      ref={(el) => {
-                        buttonRefs.current[index] = el;
-                      }}
-                    />
+                    <div key={device.id}>
+                      <DeviceButton
+                        device={device}
+                        focused={index === focusedIndex}
+                        sending={sendingTo === device.id}
+                        onSend={sendToDevice}
+                        onAskPorts={(d) => {
+                          setPortsText("");
+                          setPortsFor(portsFor === d.id ? null : d.id);
+                        }}
+                        ref={(el) => {
+                          buttonRefs.current[index] = el;
+                        }}
+                      />
+                      {portsFor === device.id && (
+                        <div className="flex items-center gap-1.5 px-3 pb-1.5 pt-0.5">
+                          <input
+                            autoFocus
+                            value={portsText}
+                            onChange={(e) => setPortsText(e.target.value.replace(/[^\d ,]/g, ""))}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && ports) {
+                                setPortsFor(null);
+                                sendToDevice(device, ports);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setPortsFor(null);
+                              }
+                            }}
+                            placeholder="Ports, e.g. 8400"
+                            aria-label={`Ports to forward to ${device.name}`}
+                            className="min-w-0 flex-1 rounded-md border border-gray-300 bg-white px-2 py-1 text-xs text-gray-800 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-200"
+                          />
+                          <button
+                            onClick={() => {
+                              if (!ports) return;
+                              setPortsFor(null);
+                              sendToDevice(device, ports);
+                            }}
+                            disabled={!ports}
+                            className="shrink-0 rounded-md bg-blue-500 px-2 py-1 text-xs font-medium text-white hover:bg-blue-600 disabled:opacity-50"
+                            type="button"
+                          >
+                            Send
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </>
@@ -256,4 +299,12 @@ export default function PickerWindow() {
       )}
     </div>
   );
+}
+
+/** "8400, 9000" → [8400, 9000]: 1 to 4 ports from 1 to 65535, else null. */
+function parsePorts(text: string): number[] | null {
+  const parts = text.split(/[\s,]+/).filter(Boolean);
+  const ports = parts.map(Number);
+  const valid = ports.length > 0 && ports.length <= 4 && ports.every((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+  return valid ? ports : null;
 }
