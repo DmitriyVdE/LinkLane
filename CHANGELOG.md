@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that page). The picker lists every browser registered with Windows, with
   its icon, and opens links in it, private windows included. Press Ctrl+C to
   copy the link. Opening a link in the background is macOS only.
+- **Browser profiles.** Give a browser profile its own entry in the
+  picker, so a link opens right in that profile: tick it in Preferences ›
+  Apps › Browser profiles. Works for Chromium browsers (Chrome, Edge, Brave,
+  Vivaldi) and Firefox-based ones (Firefox, Zen, LibreWolf), on macOS and
+  Windows. Each profile entry has its own order, hotkey and Hide.
 
 ## [0.3.1] - 2026-12-04
 
