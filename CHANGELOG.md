@@ -5,6 +5,14 @@ All notable changes to LinkLane are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Copy the link code.** When another computer asks to link, a Copy button
+  next to the code in Preferences › Devices, for pasting it on the other
+  computer through a shared clipboard or a remote session.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
