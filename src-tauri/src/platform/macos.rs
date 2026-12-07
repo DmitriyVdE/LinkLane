@@ -90,31 +90,61 @@ pub fn app_icon_png(app_name: &str) -> Option<Vec<u8>> {
     Some(png_data)
 }
 
-/// Opens `url` in the app. `private_arg` is the app's private-window flag,
-/// set only when the person asked for a private window.
-pub fn launch(app_name: &str, url: &str, private_arg: Option<&str>, background: bool) {
+/// Opens `url` in the app. `browser_args` are flags for the browser itself:
+/// a profile, a private window.
+pub fn launch(app_name: &str, url: &str, browser_args: &[String], background: bool) {
     Command::new("open")
-        .args(open_args(app_name, url, private_arg, background))
+        .args(open_args(app_name, url, browser_args, background))
         .spawn()
         .ok();
 }
 
-fn open_args(app_name: &str, url: &str, private_arg: Option<&str>, background: bool) -> Vec<String> {
+fn open_args(app_name: &str, url: &str, browser_args: &[String], background: bool) -> Vec<String> {
     let mut args: Vec<String> = vec!["-a".to_string(), app_name.to_string()];
 
     if background {
         args.push("--background".to_string());
     }
 
-    if let Some(private_arg) = private_arg {
+    // `--new`: a running app only gets the flags as a new instance, which
+    // hands them to the running one (checked for Chrome, Edge and Zen).
+    if !browser_args.is_empty() {
         args.push("--new".to_string());
         args.push("--args".to_string());
-        args.push(private_arg.to_string());
+        args.extend(browser_args.iter().cloned());
     }
 
-    // URL must come last (after private-mode flags)
+    // URL must come last (after the browser's flags)
     args.push(url.to_string());
     args
+}
+
+/// Where the browser `app_name` keeps its profiles, under
+/// `~/Library/Application Support`.
+pub fn profile_source(app_name: &str) -> Option<crate::profiles::Source> {
+    use crate::profiles::Family::{Chromium, Firefox};
+    let (family, dir) = match app_name {
+        "Google Chrome" => (Chromium, "Google/Chrome"),
+        "Google Chrome Beta" => (Chromium, "Google/Chrome Beta"),
+        "Google Chrome Dev" => (Chromium, "Google/Chrome Dev"),
+        "Google Chrome Canary" => (Chromium, "Google/Chrome Canary"),
+        "Chromium" => (Chromium, "Chromium"),
+        "Microsoft Edge" => (Chromium, "Microsoft Edge"),
+        "Microsoft Edge Beta" => (Chromium, "Microsoft Edge Beta"),
+        "Microsoft Edge Dev" => (Chromium, "Microsoft Edge Dev"),
+        "Microsoft Edge Canary" => (Chromium, "Microsoft Edge Canary"),
+        "Brave Browser" => (Chromium, "BraveSoftware/Brave-Browser"),
+        "Brave Browser Beta" => (Chromium, "BraveSoftware/Brave-Browser-Beta"),
+        "Vivaldi" => (Chromium, "Vivaldi"),
+        "Thorium" => (Chromium, "Thorium"),
+        "Firefox" | "Firefox Developer Edition" | "Firefox Nightly" => (Firefox, "Firefox"),
+        "Zen" | "Zen Browser" => (Firefox, "zen"),
+        "LibreWolf" => (Firefox, "librewolf"),
+        "Floorp" => (Firefox, "Floorp"),
+        "Waterfox" => (Firefox, "Waterfox"),
+        _ => return None,
+    };
+    Some(crate::profiles::Source { family, dir: dirs::data_dir()?.join(dir) })
 }
 
 pub fn is_default_browser() -> bool {
@@ -168,9 +198,18 @@ mod tests {
     use super::open_args;
 
     #[test]
+    fn profile_flags_go_to_the_browser() {
+        let args = ["--profile-directory=Profile 2".to_string()];
+        assert_eq!(
+            open_args("Google Chrome", "https://example.com", &args, false),
+            ["-a", "Google Chrome", "--new", "--args", "--profile-directory=Profile 2", "https://example.com"]
+        );
+    }
+
+    #[test]
     fn opens_the_url_in_the_app() {
         assert_eq!(
-            open_args("Safari", "https://example.com", None, false),
+            open_args("Safari", "https://example.com", &[], false),
             ["-a", "Safari", "https://example.com"]
         );
     }
@@ -178,7 +217,7 @@ mod tests {
     #[test]
     fn private_and_background_flags_come_before_the_url() {
         assert_eq!(
-            open_args("Google Chrome", "https://example.com", Some("--incognito"), true),
+            open_args("Google Chrome", "https://example.com", &["--incognito".to_string()], true),
             [
                 "-a",
                 "Google Chrome",

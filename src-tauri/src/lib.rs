@@ -1,11 +1,12 @@
 mod apps;
 mod commands;
 mod platform;
+mod profiles;
 mod settings;
 mod state;
 mod tray;
 
-use commands::apps::{get_installed_apps, get_installed_app_count, rescan_apps};
+use commands::apps::{get_browser_profiles, get_installed_apps, get_installed_app_count, rescan_apps, set_profile_shown};
 use commands::browser::{
     copy_url_to_clipboard, factory_reset, get_current_url, is_default_browser, launch_browser,
     set_as_default_browser,
@@ -59,6 +60,8 @@ pub fn run() {
             get_installed_apps,
             get_installed_app_count,
             rescan_apps,
+            get_browser_profiles,
+            set_profile_shown,
             launch_browser,
             get_current_url,
             copy_url_to_clipboard,
@@ -217,13 +220,8 @@ fn rescan_apps_initial(state: &AppState) -> bool {
         }
 
         for name in &browser_names {
-            if !settings.apps.iter().any(|a| &a.name == name) {
-                settings.apps.push(settings::AppEntry {
-                    name: name.clone(),
-                    hotkey: None,
-                    is_installed: true,
-                    is_hidden: false,
-                });
+            if !settings.apps.iter().any(|a| a.is(name, None)) {
+                settings.apps.push(settings::AppEntry::new(name.clone(), None));
             }
         }
 

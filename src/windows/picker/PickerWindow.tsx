@@ -1,3 +1,4 @@
+import { appKey } from "../../apps";
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -174,7 +175,7 @@ export default function PickerWindow() {
             {visibleApps.length > 0 ? (
               visibleApps.map((app, index) => (
                 <AppButton
-                  key={app.name}
+                  key={appKey(app)}
                   app={app}
                   url={url}
                   index={index}

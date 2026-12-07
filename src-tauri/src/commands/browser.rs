@@ -22,6 +22,7 @@ pub(crate) fn is_launchable_url(url: &str) -> bool {
 #[tauri::command]
 pub fn launch_browser(
     app_name: String,
+    profile: Option<String>,
     url: String,
     is_private: bool,
     is_background: bool,
@@ -45,7 +46,17 @@ pub fn launch_browser(
         None => url,
     };
 
-    crate::platform::launch(&app_name, &final_url, private_arg, is_background);
+    let mut browser_args = Vec::new();
+    if let Some(id) = &profile {
+        // Only a profile the browser has: the id goes on its command line.
+        if !crate::profiles::list(&app_name).iter().any(|p| &p.id == id) {
+            return Err(format!("{app_name} doesn't have that profile any more."));
+        }
+        browser_args.extend(crate::profiles::launch_args(&app_name, id, private_arg.is_some()));
+    }
+    browser_args.extend(private_arg.map(String::from));
+
+    crate::platform::launch(&app_name, &final_url, &browser_args, is_background);
 
     Ok(())
 }

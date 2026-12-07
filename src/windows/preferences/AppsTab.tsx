@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { useApps } from "../../hooks/useApps";
@@ -19,7 +19,9 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import type { InstalledApp } from "../../types";
+import type { BrowserProfiles, InstalledApp } from "../../types";
+import { appKey } from "../../apps";
+import { useTauriEvent } from "../../hooks/useTauriEvent";
 
 function normalizeHotkey(value: string): string | null {
   const trimmed = value.trim();
@@ -40,8 +42,8 @@ function SortableAppItem({
 }: {
   app: InstalledApp;
   index: number;
-  onSetHotkey: (appName: string, hotkey: string | null) => void;
-  onSetHidden: (appName: string, isHidden: boolean) => void;
+  onSetHotkey: (key: string, hotkey: string | null) => void;
+  onSetHidden: (app: InstalledApp, isHidden: boolean) => void;
   isSavingHidden: boolean;
 }) {
   const {
@@ -51,7 +53,7 @@ function SortableAppItem({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: app.name });
+  } = useSortable({ id: appKey(app) });
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -86,6 +88,7 @@ function SortableAppItem({
         )}
         <span className={`text-sm ${app.is_hidden ? "opacity-60" : ""}`}>
           {app.name}
+          {app.profile_name && <span className="text-gray-500 dark:text-gray-400"> · {app.profile_name}</span>}
         </span>
         {app.is_hidden && (
           <span className="rounded bg-gray-200 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-gray-600 dark:bg-gray-700 dark:text-gray-300">
@@ -103,23 +106,23 @@ function SortableAppItem({
           onChange={(event) => {
             const rawValue = event.target.value;
             if (!rawValue) {
-              onSetHotkey(app.name, null);
+              onSetHotkey(appKey(app), null);
               return;
             }
 
             const normalized = normalizeHotkey(rawValue);
             if (normalized) {
-              onSetHotkey(app.name, normalized);
+              onSetHotkey(appKey(app), normalized);
             }
           }}
           className="h-7 w-9 rounded-md border border-gray-300 bg-white text-center text-xs font-medium uppercase text-gray-700 outline-none ring-blue-500 transition focus:ring-2 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
-          aria-label={`Hotkey for ${app.name}`}
+          aria-label={`Hotkey for ${app.profile_name ?? app.name}`}
           title="Single letter or number"
         />
       </label>
       <button
         type="button"
-        onClick={() => onSetHidden(app.name, !app.is_hidden)}
+        onClick={() => onSetHidden(app, !app.is_hidden)}
         disabled={isSavingHidden}
         className="ml-2 inline-flex items-center gap-1 rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-600 transition hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
         title={app.is_hidden ? "Show in picker" : "Hide from picker"}
@@ -149,7 +152,7 @@ export default function AppsTab() {
       setApps(initialApps);
       setSavedHotkeys(
         Object.fromEntries(
-          initialApps.map((app) => [app.name, app.hotkey ?? null])
+          initialApps.map((app) => [appKey(app), app.hotkey ?? null])
         )
       );
     }
@@ -166,20 +169,20 @@ export default function AppsTab() {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
 
-    const oldIndex = apps.findIndex((a) => a.name === active.id);
-    const newIndex = apps.findIndex((a) => a.name === over.id);
+    const oldIndex = apps.findIndex((a) => appKey(a) === active.id);
+    const newIndex = apps.findIndex((a) => appKey(a) === over.id);
     const reordered = arrayMove(apps, oldIndex, newIndex);
     setApps(reordered);
 
     await invoke("reorder_apps", {
-      orderedNames: reordered.map((a) => a.name),
+      ordered: reordered.map((a) => ({ name: a.name, profile: a.profile })),
     });
   };
 
-  const handleSetHotkey = (appName: string, hotkey: string | null) => {
+  const handleSetHotkey = (key: string, hotkey: string | null) => {
     setApps((prev) =>
       prev.map((item) => {
-        if (item.name === appName) {
+        if (appKey(item) === key) {
           return { ...item, hotkey };
         }
 
@@ -192,27 +195,29 @@ export default function AppsTab() {
     );
   };
 
-  const handleSetHidden = (appName: string, isHidden: boolean) => {
+  const handleSetHidden = (app: InstalledApp, isHidden: boolean) => {
+    const key = appKey(app);
     const previousHidden =
-      apps.find((item) => item.name === appName)?.is_hidden ?? false;
+      apps.find((item) => appKey(item) === key)?.is_hidden ?? false;
 
-    setSavingHiddenApps((prev) => ({ ...prev, [appName]: true }));
+    setSavingHiddenApps((prev) => ({ ...prev, [key]: true }));
     setApps((prev) =>
       prev.map((item) =>
-        item.name === appName ? { ...item, is_hidden: isHidden } : item
+        appKey(item) === key ? { ...item, is_hidden: isHidden } : item
       )
     );
 
     setTimeout(() => {
       invoke("set_app_hidden", {
-        appName,
+        appName: app.name,
+        profile: app.profile,
         isHidden,
       })
         .catch((error) => {
           console.error("Failed to update hidden state:", error);
           setApps((prev) =>
             prev.map((item) =>
-              item.name === appName
+              appKey(item) === key
                 ? { ...item, is_hidden: previousHidden }
                 : item
             )
@@ -221,7 +226,7 @@ export default function AppsTab() {
         .finally(() => {
           setSavingHiddenApps((prev) => {
             const next = { ...prev };
-            delete next[appName];
+            delete next[key];
             return next;
           });
         });
@@ -229,7 +234,7 @@ export default function AppsTab() {
   };
 
   const changedHotkeyApps = apps.filter(
-    (app) => (savedHotkeys[app.name] ?? null) !== (app.hotkey ?? null)
+    (app) => (savedHotkeys[appKey(app)] ?? null) !== (app.hotkey ?? null)
   );
   const hasPendingHotkeyChanges = changedHotkeyApps.length > 0;
 
@@ -242,13 +247,14 @@ export default function AppsTab() {
       invoke("set_app_hotkeys", {
         updates: changedHotkeyApps.map((app) => ({
           appName: app.name,
+          profile: app.profile,
           hotkey: app.hotkey,
         })),
       })
         .then(() => {
           setSavedHotkeys(
             Object.fromEntries(
-              apps.map((app) => [app.name, app.hotkey ?? null])
+              apps.map((app) => [appKey(app), app.hotkey ?? null])
             )
           );
         })
@@ -277,18 +283,18 @@ export default function AppsTab() {
         onDragEnd={handleDragEnd}
       >
         <SortableContext
-          items={apps.map((a) => a.name)}
+          items={apps.map(appKey)}
           strategy={verticalListSortingStrategy}
         >
           <div className="space-y-2">
             {apps.map((app, index) => (
               <SortableAppItem
-                key={app.name}
+                key={appKey(app)}
                 app={app}
                 index={index}
                 onSetHotkey={handleSetHotkey}
                 onSetHidden={handleSetHidden}
-                isSavingHidden={savingHiddenApps[app.name] ?? false}
+                isSavingHidden={savingHiddenApps[appKey(app)] ?? false}
               />
             ))}
           </div>
@@ -319,6 +325,78 @@ export default function AppsTab() {
           </div>
         </div>
       )}
+      <BrowserProfilesSection />
+    </div>
+  );
+}
+
+/** Browsers with several profiles: a ticked profile gets its own entry above. */
+function BrowserProfilesSection() {
+  const [browsers, setBrowsers] = useState<BrowserProfiles[]>([]);
+  const [filters, setFilters] = useState<Record<string, string>>({});
+
+  const load = useCallback(() => {
+    invoke<BrowserProfiles[]>("get_browser_profiles")
+      .then(setBrowsers)
+      .catch((error) => console.error("Failed to read browser profiles:", error));
+  }, []);
+  useEffect(load, [load]);
+  useTauriEvent("apps-updated", load);
+
+  if (browsers.length === 0) return null;
+
+  return (
+    <div className="mt-6">
+      <p className="text-sm font-medium">Browser profiles</p>
+      <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+        Tick a profile to give it its own entry, so links open right in that profile. A profile always opens in
+        front, also when you ask for the background.
+      </p>
+      {browsers.map((browser) => {
+        const filter = (filters[browser.app_name] ?? "").toLowerCase();
+        const ticked = browser.profiles.filter((p) => p.shown).length;
+        return (
+          <details key={browser.app_name} className="mt-2 rounded-xl bg-gray-50 p-3 dark:bg-gray-800">
+            <summary className="cursor-pointer text-sm">
+              {browser.app_name}{" "}
+              <span className="text-xs text-gray-500 dark:text-gray-400">
+                {browser.profiles.length} profiles{ticked > 0 ? `, ${ticked} listed` : ""}
+              </span>
+            </summary>
+            {browser.profiles.length > 8 && (
+              <input
+                value={filters[browser.app_name] ?? ""}
+                onChange={(e) => setFilters((prev) => ({ ...prev, [browser.app_name]: e.target.value }))}
+                placeholder="Filter"
+                aria-label={`Filter ${browser.app_name} profiles`}
+                className="mt-2 w-full rounded-md border border-gray-300 bg-white px-2 py-1 text-sm dark:border-gray-600 dark:bg-gray-900"
+              />
+            )}
+            <ul className="mt-2 max-h-60 space-y-1 overflow-y-auto">
+              {browser.profiles
+                .filter((p) => p.name.toLowerCase().includes(filter))
+                .map((profile) => (
+                  <li key={profile.id}>
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={profile.shown}
+                        onChange={() =>
+                          invoke("set_profile_shown", {
+                            appName: browser.app_name,
+                            profile: profile.id,
+                            shown: !profile.shown,
+                          }).catch((error) => console.error("Failed to change the profile:", error))
+                        }
+                      />
+                      <span className="truncate">{profile.name}</span>
+                    </label>
+                  </li>
+                ))}
+            </ul>
+          </details>
+        );
+      })}
     </div>
   );
 }
