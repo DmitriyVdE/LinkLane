@@ -622,17 +622,63 @@ impl Service {
         }
     }
 
-    /// Stops a forward from the Devices tab.
-    pub fn stop_forward(&self, key: &str) {
-        let removed = {
+    /// Stops a forward from the Devices tab, and tells the other device so
+    /// it ends there too (if it can't be reached, it ends there by its
+    /// `Lifetime`).
+    pub fn stop_forward(self: &Arc<Self>, key: &str) {
+        let stopped = {
             let mut forwards = self.forwards.lock().unwrap();
             match key.split_once(':') {
-                Some(("grant", id)) => forwards.grants.remove(id).is_some(),
-                Some(("listen", port)) => port.parse().ok().and_then(|p: u16| forwards.listens.remove(&p)).is_some(),
-                _ => false,
+                Some(("grant", id)) => forwards.grants.remove(id).map(|g| (g.device, id.to_string(), g.port)),
+                Some(("listen", port)) => port
+                    .parse()
+                    .ok()
+                    .and_then(|p: u16| forwards.listens.remove(&p).map(|l| (l.device, l.grant, p))),
+                _ => None,
             }
         };
-        if removed {
+        let Some((device, grant, port)) = stopped else {
+            return;
+        };
+        log::info!("devices: stopped forwarding localhost:{port}");
+        self.hooks.changed();
+        let this = self.clone();
+        tauri::async_runtime::spawn(async move { this.tell_forward_stopped(&device, &grant).await });
+    }
+
+    async fn tell_forward_stopped(&self, device: &str, grant: &str) {
+        let told = async {
+            let (mut tls, _) = self.connect(device).await.map_err(io::Error::other)?;
+            send(&mut tls, &Msg::StopForward { grant: grant.to_string() }).await?;
+            timeout(STEP_TIMEOUT, recv(&mut tls)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            Ok::<_, io::Error>(())
+        };
+        if let Err(e) = told.await {
+            log::debug!("devices: couldn't tell the other device a forward stopped: {e}");
+        }
+    }
+
+    /// The other device stopped the forward `grant`: ends it here too.
+    pub(super) fn forward_stopped_by(&self, device: &str, grant: &str) {
+        let ports = {
+            let mut forwards = self.forwards.lock().unwrap();
+            let mut ports = Vec::new();
+            if forwards.grants.get(grant).is_some_and(|g| g.device == device) {
+                ports.extend(forwards.grants.remove(grant).map(|g| g.port));
+            }
+            forwards.listens.retain(|port, l| {
+                let theirs = l.device == device && l.grant == grant;
+                if theirs {
+                    ports.push(*port);
+                }
+                !theirs
+            });
+            ports
+        };
+        for port in &ports {
+            log::info!("devices: the other device stopped the forward of localhost:{port}");
+        }
+        if !ports.is_empty() {
             self.hooks.changed();
         }
     }

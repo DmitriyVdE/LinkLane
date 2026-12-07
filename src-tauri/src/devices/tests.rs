@@ -1008,9 +1008,7 @@ async fn stopping_on_the_sender_cuts_connections_and_closes_the_listener() {
 
     a.service.stop_forward(&format!("grant:{}", grant_ids(&a)[0]));
     assert!(ask(&mut open, b"more").await.is_empty(), "the open connection was cut");
-    // The next connection hears the grant ended, and the listener closes.
-    let mut next = connect_forward(&b, port).await;
-    assert!(ask(&mut next, b"hi").await.is_empty());
+    // b is told, so its listener closes without waiting for a connection.
     assert!(eventually(|| b.service.forward_local_port(port).is_none()).await);
 }
 
@@ -1022,6 +1020,8 @@ async fn stopping_on_the_receiver_closes_the_listener() {
     let local = b.service.forward_local_port(port).unwrap();
     b.service.stop_forward(&format!("listen:{port}"));
     assert!(b.service.view().forwards.is_empty());
+    // a is told, so it doesn't list the forward any more either.
+    assert!(eventually(|| a.service.view().forwards.is_empty()).await);
     assert!(eventually(|| std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, local)).is_err()).await);
 }
 

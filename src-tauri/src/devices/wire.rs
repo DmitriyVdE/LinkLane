@@ -46,6 +46,9 @@ pub enum Msg {
     Forward { grant: String },
     /// The grant ended: close the listener for it.
     ForwardEnded,
+    /// The sender stopped the forward `grant` (Stop in the Devices tab, on
+    /// either side): end it. Answered with `ok`.
+    StopForward { grant: String },
     /// The sender no longer links with you.
     Unlink,
     /// Answer to `open_link` from a device this one isn't linked with (any

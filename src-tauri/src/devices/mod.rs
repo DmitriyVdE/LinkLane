@@ -1309,6 +1309,7 @@ impl Service {
                 // Listening before the link opens, so its first request
                 // already reaches the other device.
                 if let Err(message) = self.open_forwards(&peer_id, &forwards).await {
+                    log::info!("devices: didn't open a link from {name}: {message}");
                     return reply_error(&mut tls, &message).await;
                 }
                 // The parsed form: what was checked is what opens.
@@ -1328,6 +1329,10 @@ impl Service {
                 let sent = send(&mut tls, &Msg::Ok).await;
                 self.update_running();
                 sent
+            }
+            Msg::StopForward { grant } => {
+                self.forward_stopped_by(&peer_id, &grant);
+                send(&mut tls, &Msg::Ok).await
             }
             Msg::PairStart => self.respond_link(tls, &peer_id, name).await,
             _ => reply_error(&mut tls, "Unexpected message.").await,

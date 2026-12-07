@@ -50,7 +50,7 @@ A link to `localhost` sent to a linked computer works there too: that computer f
 How it works:
 
 - Before it opens the link, the other computer listens on its own `localhost` (127.0.0.1 and ::1, never its network address) on that port, and passes each connection to this computer over its own TLS connection. The link stays `localhost`, so cookies and sign-ins behave as they do here.
-- Only the computer you sent the link to can use the port, and only for a while: a sign-in's port closes 30 seconds after it was used, or after 10 minutes, a dev server's after an hour without connections. **Preferences → Devices** lists forwarded ports on both computers, with **Stop**.
+- Only the computer you sent the link to can use the port, and only for a while: a sign-in's port closes 30 seconds after it was used, or after 10 minutes, a dev server's after an hour without connections. **Preferences → Devices** lists forwarded ports on both computers, with **Stop**, which ends the forward on both.
 - If the port is in use on the other computer, the link isn't opened there and you see why.
 - `https://localhost` works too, but the other computer's browser has to trust the dev certificate.
 
