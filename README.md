@@ -9,6 +9,7 @@ LinkLane is a browser picker for macOS and Windows that lets you choose which br
 - **Browser Picker** — A compact floating window appears on the active monitor whenever a URL is opened. Select a browser with a click, keyboard arrow keys, or an assigned hotkey.
 - **Hotkeys** — Assign a single-key shortcut (a–z, 0–9) to any browser for instant, one-press launching.
 - **Private / Incognito Mode** — Press **Shift+Enter** to open the URL in a private window (supports Chrome, Firefox, Edge, Brave, Safari, and more).
+- **Browser Profiles** — Give a browser profile its own entry (Chrome "Work", a Firefox profile) in **Preferences → Apps → Browser profiles**, so links open right in that profile. Works for Chrome, Edge, Brave, Vivaldi and other Chromium browsers, and for Firefox, Zen, LibreWolf and other Firefox-based browsers, on macOS and Windows. A profile entry has its own order, hotkey and Hide, and always opens in front.
 - **Background Launch** — Press **Alt+Enter** to open the link without switching focus to the browser (macOS only).
 - **Copy URL** — Press **Cmd+C** (**Ctrl+C** on Windows) from the picker to copy the current URL to the clipboard.
 - **System Tray** — Restore the last URL, open a URL from the clipboard, access preferences, or quit — all from the menu bar (the notification area on Windows).

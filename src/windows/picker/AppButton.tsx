@@ -2,6 +2,7 @@ import { forwardRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { InstalledApp } from "../../types";
+import { appLabel } from "../../apps";
 
 interface Props {
   app: InstalledApp;
@@ -16,6 +17,7 @@ const AppButton = forwardRef<HTMLButtonElement, Props>(
       if (!url) return;
       await invoke("launch_browser", {
         appName: app.name,
+        profile: app.profile,
         url,
         isPrivate: e.shiftKey,
         isBackground: e.altKey,
@@ -35,8 +37,9 @@ const AppButton = forwardRef<HTMLButtonElement, Props>(
         }`}
         type="button"
         tabIndex={focused ? 0 : -1}
+        title={app.profile_name ? `${app.name}: ${app.profile_name}` : undefined}
       >
-        <span className="flex items-center gap-3">
+        <span className="flex min-w-0 items-center gap-3">
           {app.icon ? (
             <img src={app.icon} alt="" className="size-6 shrink-0" />
           ) : (
@@ -44,7 +47,7 @@ const AppButton = forwardRef<HTMLButtonElement, Props>(
               {app.name[0]}
             </span>
           )}
-          <span>{app.name}</span>
+          <span className="truncate">{appLabel(app)}</span>
         </span>
 
         {app.hotkey && (

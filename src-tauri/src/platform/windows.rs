@@ -249,10 +249,10 @@ pub fn app_icon_png(app_name: &str) -> Option<Vec<u8>> {
     icon::png_from_file(path, *index, 64).or_else(|| icon::png_from_file(&browser.exe, 0, 64))
 }
 
-/// Opens `url` in the browser. `private_arg` is its private-window flag, set
-/// only when the person asked for a private window. There is no way to open a
-/// window behind the current one on Windows, so `background` is ignored.
-pub fn launch(app_name: &str, url: &str, private_arg: Option<&str>, _background: bool) {
+/// Opens `url` in the browser. `browser_args` are flags for the browser
+/// itself: a profile, a private window. There is no way to open a window
+/// behind the current one on Windows, so `background` is ignored.
+pub fn launch(app_name: &str, url: &str, browser_args: &[String], _background: bool) {
     // Seshboard's own link, made by `apps::seshboard_url`, goes through the
     // shell so Seshboard handles it like any other `seshboard:` link.
     if url.to_ascii_lowercase().starts_with("seshboard:") {
@@ -266,7 +266,7 @@ pub fn launch(app_name: &str, url: &str, private_arg: Option<&str>, _background:
     };
 
     if let Err(e) = Command::new(&browser.exe)
-        .args(launch_args(url, private_arg))
+        .args(launch_args(url, browser_args))
         // Shift+click opens a private window, and Firefox-based browsers that
         // start while Shift is down offer Troubleshoot Mode instead. Others ignore it.
         .env("MOZ_DISABLE_SAFE_MODE_KEY", "1")
@@ -276,14 +276,52 @@ pub fn launch(app_name: &str, url: &str, private_arg: Option<&str>, _background:
     }
 }
 
-fn launch_args(url: &str, private_arg: Option<&str>) -> Vec<String> {
-    let mut args = Vec::new();
-    if let Some(private_arg) = private_arg {
-        args.push(private_arg.to_string());
-    }
-    // URL must come last (after private-mode flags)
+fn launch_args(url: &str, browser_args: &[String]) -> Vec<String> {
+    let mut args = browser_args.to_vec();
+    // URL must come last (after the browser's flags)
     args.push(url.to_string());
     args
+}
+
+/// Where the browser `app_name` keeps its profiles, found from its exe, so
+/// the name it registered under doesn't matter.
+pub fn profile_source(app_name: &str) -> Option<crate::profiles::Source> {
+    let browser = browsers().into_iter().find(|b| b.name == app_name)?;
+    profile_source_for(std::path::Path::new(&browser.exe), &dirs::data_local_dir()?, &dirs::data_dir()?)
+}
+
+/// Firefox-based browsers keep `profiles.ini` in `%APPDATA%\<folder>`.
+/// Chromium ones are installed as `...\<vendor>\<product>\Application\x.exe`
+/// and keep `User Data` in `%LOCALAPPDATA%\<vendor>\<product>` (or
+/// `%LOCALAPPDATA%\<product>` for Vivaldi installed per user).
+fn profile_source_for(
+    exe: &std::path::Path,
+    local: &std::path::Path,
+    roaming: &std::path::Path,
+) -> Option<crate::profiles::Source> {
+    use crate::profiles::{Family, Source};
+    let file = exe.file_name()?.to_str()?.to_ascii_lowercase();
+    let firefox = match file.as_str() {
+        "firefox.exe" => Some(r"Mozilla\Firefox"),
+        "zen.exe" => Some("zen"),
+        "librewolf.exe" => Some("librewolf"),
+        "floorp.exe" => Some("Floorp"),
+        "waterfox.exe" => Some("Waterfox"),
+        _ => None,
+    };
+    if let Some(folder) = firefox {
+        return Some(Source { family: Family::Firefox, dir: roaming.join(folder) });
+    }
+    if !matches!(file.as_str(), "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" | "thorium.exe") {
+        return None;
+    }
+    let product = exe.parent()?.parent()?;
+    let vendor = product.parent()?.file_name()?;
+    let product = product.file_name()?;
+    [local.join(vendor).join(product).join("User Data"), local.join(product).join("User Data")]
+        .into_iter()
+        .find(|dir| dir.join("Local State").is_file())
+        .map(|dir| Source { family: Family::Chromium, dir })
 }
 
 fn shell_open(target: &str) {
@@ -571,14 +609,44 @@ ot\exist.html"
     }
 
     #[test]
-    fn private_flag_comes_before_the_url() {
+    fn browser_flags_come_before_the_url() {
+        let flags = ["--profile-directory=Profile 1".to_string(), "--incognito".to_string()];
         assert_eq!(
-            launch_args("https://example.com", Some("--incognito")),
-            ["--incognito", "https://example.com"]
+            launch_args("https://example.com", &flags),
+            ["--profile-directory=Profile 1", "--incognito", "https://example.com"]
         );
-        assert_eq!(
-            launch_args("https://example.com", None),
-            ["https://example.com"]
-        );
+        assert_eq!(launch_args("https://example.com", &[]), ["https://example.com"]);
+    }
+
+    #[test]
+    fn finds_where_a_browser_keeps_its_profiles() {
+        use crate::profiles::Family;
+        let root = std::env::temp_dir().join(format!("linklane-profiles-{}", std::process::id()));
+        let (local, roaming) = (root.join("Local"), root.join("Roaming"));
+        for dir in [r"Google\Chrome\User Data", r"Vivaldi\User Data"] {
+            std::fs::create_dir_all(local.join(dir)).unwrap();
+            std::fs::write(local.join(dir).join("Local State"), "{}").unwrap();
+        }
+        let chrome = profile_source_for(
+            std::path::Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            &local,
+            &roaming,
+        )
+        .unwrap();
+        assert_eq!((chrome.family, chrome.dir), (Family::Chromium, local.join(r"Google\Chrome\User Data")));
+        let vivaldi = profile_source_for(&local.join(r"Vivaldi\Application\vivaldi.exe"), &local, &roaming).unwrap();
+        assert_eq!(vivaldi.dir, local.join(r"Vivaldi\User Data"));
+        let firefox = profile_source_for(
+            std::path::Path::new(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+            &local,
+            &roaming,
+        )
+        .unwrap();
+        assert_eq!((firefox.family, firefox.dir), (Family::Firefox, roaming.join(r"Mozilla\Firefox")));
+        // Not installed for this user (no Local State), or not a known browser.
+        let edge = std::path::Path::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe");
+        assert!(profile_source_for(edge, &local, &roaming).is_none());
+        assert!(profile_source_for(std::path::Path::new(r"C:\Apps\Other\other.exe"), &local, &roaming).is_none());
+        std::fs::remove_dir_all(&root).ok();
     }
 }

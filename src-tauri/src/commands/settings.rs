@@ -15,20 +15,34 @@ pub fn save_app_settings(state: State<'_, AppState>, settings: crate::settings::
     crate::settings::save_settings(&current);
 }
 
+/// An entry in the apps list: a browser, or one of its profiles.
+#[derive(Debug, Deserialize)]
+pub struct AppKey {
+    pub name: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+impl AppKey {
+    fn matches(&self, entry: &crate::settings::AppEntry) -> bool {
+        entry.is(&self.name, self.profile.as_deref())
+    }
+}
+
 #[tauri::command]
-pub fn reorder_apps(app: tauri::AppHandle, state: State<'_, AppState>, ordered_names: Vec<String>) {
+pub fn reorder_apps(app: tauri::AppHandle, state: State<'_, AppState>, ordered: Vec<AppKey>) {
     let mut settings = state.settings.lock().unwrap();
 
-    let mut reordered = Vec::with_capacity(ordered_names.len());
-    for name in &ordered_names {
-        if let Some(entry) = settings.apps.iter().find(|a| &a.name == name) {
+    let mut reordered = Vec::with_capacity(ordered.len());
+    for key in &ordered {
+        if let Some(entry) = settings.apps.iter().find(|a| key.matches(a)) {
             reordered.push(entry.clone());
         }
     }
 
     // Append any apps not in the new order (shouldn't happen, but be safe)
     for entry in &settings.apps {
-        if !ordered_names.contains(&entry.name) {
+        if !ordered.iter().any(|key| key.matches(entry)) {
             reordered.push(entry.clone());
         }
     }
@@ -60,15 +74,16 @@ fn normalize_hotkey(value: &str) -> Option<String> {
 fn apply_hotkey_to_settings(
     settings: &mut crate::settings::Settings,
     app_name: &str,
+    profile: Option<&str>,
     hotkey: Option<String>,
 ) -> Result<(), String> {
-    if !settings.apps.iter().any(|entry| entry.name == app_name) {
+    if !settings.apps.iter().any(|entry| entry.is(app_name, profile)) {
         return Err("App not found in settings".to_string());
     }
 
     if let Some(ref key) = hotkey {
         for entry in &mut settings.apps {
-            if entry.name != app_name {
+            if !entry.is(app_name, profile) {
                 let has_same = entry
                     .hotkey
                     .as_ref()
@@ -81,7 +96,7 @@ fn apply_hotkey_to_settings(
         }
     }
 
-    if let Some(target) = settings.apps.iter_mut().find(|entry| entry.name == app_name) {
+    if let Some(target) = settings.apps.iter_mut().find(|entry| entry.is(app_name, profile)) {
         target.hotkey = hotkey;
     }
 
@@ -92,6 +107,8 @@ fn apply_hotkey_to_settings(
 #[serde(rename_all = "camelCase")]
 pub struct HotkeyUpdate {
     pub app_name: String,
+    #[serde(default)]
+    pub profile: Option<String>,
     pub hotkey: Option<String>,
 }
 
@@ -100,6 +117,7 @@ pub fn set_app_hotkey(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     app_name: String,
+    profile: Option<String>,
     hotkey: Option<String>,
 ) -> Result<(), String> {
     let normalized_hotkey = match hotkey {
@@ -108,7 +126,7 @@ pub fn set_app_hotkey(
     };
 
     let mut settings = state.settings.lock().unwrap();
-    apply_hotkey_to_settings(&mut settings, &app_name, normalized_hotkey)?;
+    apply_hotkey_to_settings(&mut settings, &app_name, profile.as_deref(), normalized_hotkey)?;
 
     crate::settings::save_settings(&settings);
 
@@ -132,7 +150,7 @@ pub fn set_app_hotkeys(
             None => None,
         };
 
-        apply_hotkey_to_settings(&mut settings, &update.app_name, normalized_hotkey)?;
+        apply_hotkey_to_settings(&mut settings, &update.app_name, update.profile.as_deref(), normalized_hotkey)?;
     }
 
     crate::settings::save_settings(&settings);
@@ -148,19 +166,17 @@ pub fn set_app_hidden(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     app_name: String,
+    profile: Option<String>,
     is_hidden: bool,
 ) -> Result<(), String> {
     let mut settings = state.settings.lock().unwrap();
 
-    if let Some(target) = settings.apps.iter_mut().find(|entry| entry.name == app_name) {
+    if let Some(target) = settings.apps.iter_mut().find(|entry| entry.is(&app_name, profile.as_deref())) {
         target.is_hidden = is_hidden;
     } else {
-        settings.apps.push(crate::settings::AppEntry {
-            name: app_name,
-            hotkey: None,
-            is_installed: true,
-            is_hidden,
-        });
+        let mut entry = crate::settings::AppEntry::new(app_name, profile);
+        entry.is_hidden = is_hidden;
+        settings.apps.push(entry);
     }
 
     crate::settings::save_settings(&settings);

@@ -8,6 +8,9 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Serialize)]
 pub struct InstalledApp {
     pub name: String,
+    /// The browser profile this entry opens links in, and its name.
+    pub profile: Option<String>,
+    pub profile_name: Option<String>,
     pub hotkey: Option<String>,
     pub icon: Option<String>,
     pub is_hidden: bool,
@@ -80,24 +83,40 @@ pub fn get_installed_apps(state: State<'_, AppState>) -> Vec<InstalledApp> {
 
     // Merge with settings (preserve order from settings)
     let mut result: Vec<InstalledApp> = Vec::new();
+    // Each browser's profiles, read once.
+    let mut profiles: std::collections::HashMap<&str, Vec<crate::profiles::Profile>> = Default::default();
 
     // First add apps from settings that are installed
     for entry in &settings.apps {
-        if browser_names.contains(&entry.name) {
-            result.push(InstalledApp {
-                name: entry.name.clone(),
-                hotkey: entry.hotkey.clone(),
-                icon: icons.get(&entry.name).cloned(),
-                is_hidden: entry.is_hidden,
-            });
+        if !browser_names.contains(&entry.name) {
+            continue;
         }
+        let profile_name = match &entry.profile {
+            None => None,
+            Some(id) => {
+                let list = profiles.entry(&entry.name).or_insert_with(|| crate::profiles::list(&entry.name));
+                // A profile that was removed in the browser isn't listed.
+                let Some(profile) = list.iter().find(|p| &p.id == id) else { continue };
+                Some(profile.name.clone())
+            }
+        };
+        result.push(InstalledApp {
+            name: entry.name.clone(),
+            profile: entry.profile.clone(),
+            profile_name,
+            hotkey: entry.hotkey.clone(),
+            icon: icons.get(&entry.name).cloned(),
+            is_hidden: entry.is_hidden,
+        });
     }
 
     // Then add newly discovered apps not in settings
     for name in &browser_names {
-        if !settings.apps.iter().any(|a| &a.name == name) {
+        if !settings.apps.iter().any(|a| a.is(name, None)) {
             result.push(InstalledApp {
                 name: name.clone(),
+                profile: None,
+                profile_name: None,
                 hotkey: None,
                 icon: icons.get(name).cloned(),
                 is_hidden: false,
@@ -125,13 +144,8 @@ pub fn rescan_apps(app: tauri::AppHandle, state: State<'_, AppState>) {
 
     // Add new ones
     for name in &browser_names {
-        if !settings.apps.iter().any(|a| &a.name == name) {
-            settings.apps.push(crate::settings::AppEntry {
-                name: name.clone(),
-                hotkey: None,
-                is_installed: true,
-                is_hidden: false,
-            });
+        if !settings.apps.iter().any(|a| a.is(name, None)) {
+            settings.apps.push(crate::settings::AppEntry::new(name.clone(), None));
         }
     }
 
@@ -139,4 +153,71 @@ pub fn rescan_apps(app: tauri::AppHandle, state: State<'_, AppState>) {
 
     cache_missing_icons(state.inner(), &browser_names);
     app.emit("apps-updated", ()).ok();
+}
+
+/// A browser's profiles, for the Apps tab.
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserProfiles {
+    pub app_name: String,
+    pub profiles: Vec<ProfileChoice>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileChoice {
+    pub id: String,
+    pub name: String,
+    /// Listed as its own entry in the picker.
+    pub shown: bool,
+}
+
+/// The installed browsers with more than one profile, and which of those
+/// profiles have their own entry.
+#[tauri::command]
+pub fn get_browser_profiles(state: State<'_, AppState>) -> Vec<BrowserProfiles> {
+    let browser_names = get_installed_browsers();
+    let settings = state.settings.lock().unwrap().clone();
+    browser_names
+        .into_iter()
+        .filter_map(|app_name| {
+            let profiles = crate::profiles::list(&app_name);
+            if profiles.len() < 2 {
+                return None;
+            }
+            let profiles = profiles
+                .into_iter()
+                .map(|p| ProfileChoice {
+                    shown: settings.apps.iter().any(|a| a.is(&app_name, Some(&p.id))),
+                    id: p.id,
+                    name: p.name,
+                })
+                .collect();
+            Some(BrowserProfiles { app_name, profiles })
+        })
+        .collect()
+}
+
+/// Gives a browser profile its own entry (after the browser's other
+/// entries), or takes it away.
+#[tauri::command]
+pub fn set_profile_shown(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    app_name: String,
+    profile: String,
+    shown: bool,
+) -> Result<(), String> {
+    if shown && !crate::profiles::list(&app_name).iter().any(|p| p.id == profile) {
+        return Err(format!("{app_name} has no such profile."));
+    }
+    let mut settings = state.settings.lock().unwrap();
+    let exists = settings.apps.iter().any(|a| a.is(&app_name, Some(&profile)));
+    if shown && !exists {
+        let at = settings.apps.iter().rposition(|a| a.name == app_name).map_or(settings.apps.len(), |i| i + 1);
+        settings.apps.insert(at, crate::settings::AppEntry::new(app_name, Some(profile)));
+    } else if !shown {
+        settings.apps.retain(|a| !a.is(&app_name, Some(&profile)));
+    }
+    crate::settings::save_settings(&settings);
+    app.emit("apps-updated", ()).ok();
+    Ok(())
 }

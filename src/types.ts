@@ -14,6 +14,9 @@ export interface Settings {
 
 export interface InstalledApp {
   name: string;
+  /** The browser profile this entry opens links in (see `apps.ts`), and its name. */
+  profile: string | null;
+  profile_name: string | null;
   hotkey: string | null;
   icon: string | null;
   is_hidden: boolean;
@@ -56,4 +59,10 @@ export interface ForwardView {
   /** True: localhost:port here goes to `device`. False: `device` uses this computer's port. */
   listening: boolean;
   kind: "callback" | "dev_server";
+}
+
+/** A browser with more than one profile, for the Apps tab. */
+export interface BrowserProfiles {
+  app_name: string;
+  profiles: { id: string; name: string; shown: boolean }[];
 }

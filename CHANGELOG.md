@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one: the other computer forwards the port here while it's needed. For a
   callback that isn't in the link, click **:port** next to the computer in
   the picker. Forwarded ports are listed in Preferences › Devices, with Stop.
+- **Browser profiles.** Give a browser profile its own entry in the
+  picker, so a link opens right in that profile: tick it in Preferences ›
+  Apps › Browser profiles. Works for Chromium browsers (Chrome, Edge, Brave,
+  Vivaldi) and Firefox-based ones (Firefox, Zen, LibreWolf), on macOS and
+  Windows. Each profile entry has its own order, hotkey and Hide.
 
 ### Fixed
 

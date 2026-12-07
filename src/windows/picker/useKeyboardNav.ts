@@ -77,6 +77,7 @@ export function useKeyboardNav({
         if (!url) return;
         await invoke("launch_browser", {
           appName: apps[focusedIndex].name,
+          profile: apps[focusedIndex].profile,
           url,
           isPrivate: shiftKey,
           isBackground: altKey,
@@ -96,6 +97,7 @@ export function useKeyboardNav({
           if (!url) return;
           await invoke("launch_browser", {
             appName: matchedApp.name,
+            profile: matchedApp.profile,
             url,
             isPrivate: shiftKey,
             isBackground: altKey,
